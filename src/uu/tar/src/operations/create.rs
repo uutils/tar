@@ -196,6 +196,11 @@ fn append_entry<W: Write>(
 fn entry_header(metadata: &Metadata) -> io::Result<Header> {
     let mut header = Header::new_gnu();
     header.set_metadata_in_mode(metadata, HeaderMode::Complete);
+    // GNU tar leaves the device fields empty, not octal zeros, for non-devices.
+    if let Some(gnu) = header.as_gnu_mut() {
+        gnu.dev_major = [0; 8];
+        gnu.dev_minor = [0; 8];
+    }
     // The type is in the typeflag; GNU tar keeps it out of the mode field.
     header.set_mode(header.mode()? & 0o7777);
     Ok(header)

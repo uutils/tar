@@ -24,6 +24,8 @@ pub struct CreateOptions {
     /// Whether to recurse into directories
     pub recursive: bool,
     pub compression: CompressionMode,
+    /// The mtime written to each entry, from `--mtime` and `--clamp-mtime`
+    pub mtime: MtimeChange,
 }
 
 impl Default for CreateOptions {
@@ -33,8 +35,21 @@ impl Default for CreateOptions {
             verbose: false,
             recursive: true,
             compression: CompressionMode::None,
+            mtime: MtimeChange::Keep,
         }
     }
+}
+
+/// The mtime of the entries of an archive, in seconds since the epoch.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MtimeChange {
+    /// Each entry keeps the mtime of its file.
+    #[default]
+    Keep,
+    /// Every entry gets this mtime (`--mtime`).
+    Set(u64),
+    /// Entries newer than this mtime get it (`--clamp-mtime`).
+    Clamp(u64),
 }
 
 /// Create a tar archive from the specified files
@@ -63,6 +78,7 @@ pub fn create_archive(
         verbose,
         recursive,
         compression,
+        ..
     } = *options;
     let output = BufWriter::new(output);
     let mut status_output = BufWriter::new(status_output);
@@ -104,11 +120,17 @@ pub fn create_archive(
         if metadata.is_dir() {
             if recursive {
                 // If it's a directory, recursively add all contents
-                append_tree(&mut builder, path, &normalized_name)
+                append_tree(&mut builder, path, &normalized_name, options)
             } else {
                 // --no-recursion: the directory entry only, named with a trailing
                 // slash like the top directory added by append_tree
-                append_entry(&mut builder, path, &normalized_name.join(""), &metadata)
+                append_entry(
+                    &mut builder,
+                    path,
+                    &normalized_name.join(""),
+                    &metadata,
+                    options,
+                )
             }
             .map_err(|e| {
                 with_io_context(e, |source| TarError::CannotAddDirectory {
@@ -118,12 +140,14 @@ pub fn create_archive(
             })?;
         } else {
             // For files and symlinks, add them directly
-            append_entry(&mut builder, path, &normalized_name, &metadata).map_err(|e| {
-                with_io_context(e, |source| TarError::CannotAddFile {
-                    path: path.to_path_buf(),
-                    source,
-                })
-            })?;
+            append_entry(&mut builder, path, &normalized_name, &metadata, options).map_err(
+                |e| {
+                    with_io_context(e, |source| TarError::CannotAddFile {
+                        path: path.to_path_buf(),
+                        source,
+                    })
+                },
+            )?;
         }
     }
 
@@ -146,6 +170,7 @@ fn append_tree<W: Write>(
     builder: &mut Builder<W>,
     src: &Path,
     name: &Path,
+    options: &CreateOptions,
 ) -> Result<(), TarError> {
     let mut stack = vec![src.to_path_buf()];
     while let Some(entry) = stack.pop() {
@@ -158,10 +183,10 @@ fn append_tree<W: Write>(
             }
             // `/` with the leading slash stripped has no name of its own.
             if entry_name != Path::new("") {
-                append_entry(builder, &entry, &entry_name, &metadata)?;
+                append_entry(builder, &entry, &entry_name, &metadata, options)?;
             }
         } else {
-            append_entry(builder, &entry, &entry_name, &metadata)?;
+            append_entry(builder, &entry, &entry_name, &metadata, options)?;
         }
     }
     Ok(())
@@ -173,15 +198,16 @@ fn append_entry<W: Write>(
     src: &Path,
     name: &Path,
     metadata: &Metadata,
+    options: &CreateOptions,
 ) -> Result<(), TarError> {
     let file_type = metadata.file_type();
     if file_type.is_file() {
         // Stat the opened file, so the size matches the data read.
         let file = fs::File::open(src)?;
-        let mut header = entry_header(&file.metadata()?);
+        let mut header = entry_header(&file.metadata()?, options);
         return Ok(builder.append_data(&mut header, name, file)?);
     }
-    let mut header = entry_header(metadata);
+    let mut header = entry_header(metadata, options);
     if file_type.is_dir() {
         builder.append_data(&mut header, name, io::empty())?;
     } else if file_type.is_symlink() {
@@ -192,10 +218,19 @@ fn append_entry<W: Write>(
     Ok(())
 }
 
-/// The header of an entry, filled from its metadata.
-fn entry_header(metadata: &Metadata) -> Header {
+/// The header of an entry, filled from its metadata and `--mtime`.
+fn entry_header(metadata: &Metadata, options: &CreateOptions) -> Header {
     let mut header = Header::new_gnu();
     header.set_metadata_in_mode(metadata, HeaderMode::Complete);
+    match options.mtime {
+        MtimeChange::Keep => {}
+        MtimeChange::Set(time) => header.set_mtime(time),
+        MtimeChange::Clamp(time) => {
+            if header.mtime().is_ok_and(|own| own > time) {
+                header.set_mtime(time);
+            }
+        }
+    }
     header
 }
 

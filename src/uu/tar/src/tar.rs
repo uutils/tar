@@ -114,6 +114,87 @@ fn path_value_parser() -> impl clap::builder::TypedValueParser<Value = PathBuf> 
     clap::builder::TypedValueParser::map(clap::builder::OsStringValueParser::new(), PathBuf::from)
 }
 
+/// The `--mtime` and `--clamp-mtime` options, read the way GNU tar reads them.
+fn mtime_option(matches: &ArgMatches) -> UResult<operations::create::MtimeChange> {
+    use operations::create::MtimeChange;
+
+    let clamp = matches.get_flag("clamp-mtime");
+    match matches.get_one::<PathBuf>("mtime") {
+        Some(value) => {
+            let time = parse_mtime(value)?;
+            Ok(if clamp {
+                MtimeChange::Clamp(time)
+            } else {
+                MtimeChange::Set(time)
+            })
+        }
+        None if clamp => Err(usage_error(
+            2,
+            "--clamp-mtime needs a date specified using --mtime",
+        )),
+        None => Ok(MtimeChange::Keep),
+    }
+}
+
+/// The time of a `--mtime` value: `@N`, or the mtime of a file named `/...` or `....`.
+fn parse_mtime(value: &Path) -> UResult<u64> {
+    let text = value.to_string_lossy();
+    if let Some(epoch) = text.strip_prefix('@') {
+        return parse_epoch(epoch).ok_or_else(|| unknown_date_format(&text));
+    }
+    if text.starts_with(['/', '.']) {
+        return file_mtime(value);
+    }
+    Err(unknown_date_format(&text))
+}
+
+/// The `N` of an `@N` value, read as GNU tar reads it.
+fn parse_epoch(text: &str) -> Option<u64> {
+    let text = text.trim_start();
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (text, None),
+    };
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !all_digits(whole) || fraction.is_some_and(|f| !all_digits(f)) {
+        return None;
+    }
+    whole.parse().ok()
+}
+
+/// The mtime of the file `path`, in whole seconds.
+fn file_mtime(path: &Path) -> UResult<u64> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(source) => {
+            errors::report_recoverable(&TarError::CannotStat {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            return Err(usage_error(2, "Date sample file not found"));
+        }
+    };
+    let modified = metadata.modified().map_err(TarError::Io)?;
+    let since_epoch = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| {
+            usage_error(
+                2,
+                format!("{}: mtime before 1970 is not supported", path.display()),
+            )
+        })?;
+    Ok(since_epoch.as_secs())
+}
+
+/// The error for a `--mtime` value that is not a time.
+fn unknown_date_format(text: &str) -> Box<dyn uucore::error::UError> {
+    usage_error(
+        2,
+        format!("Substituting -9223372036854775807 for unknown date format '{text}'"),
+    )
+}
+
 /// Builds a usage error with the given exit status. Like GNU tar, it is not
 /// followed by "Error is not recoverable": recording the code first tells the
 /// binary that this is not a fatal runtime error.
@@ -183,6 +264,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     } else {
         None
     };
+    let mtime = mtime_option(&matches)?;
 
     // Handle extract operation
     if matches.get_flag("extract") {
@@ -222,6 +304,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             verbose,
             recursive,
             compression: explicit_compression.unwrap_or(CompressionMode::None),
+            mtime,
         };
         let output_is_stdout = archive_path == Path::new("-");
         return if output_is_stdout {
@@ -345,6 +428,10 @@ pub fn uu_app() -> Command {
             // Common options
             arg!(-v --verbose "Verbosely list files processed"),
             arg!(--"no-recursion" "Avoid descending automatically in directories"),
+            arg!(--mtime <VALUE> "Use DATE-OR-FILE as the mtime of every archived entry")
+                .value_name("DATE-OR-FILE")
+                .value_parser(path_value_parser()),
+            arg!(--"clamp-mtime" "Only lower the mtimes newer than --mtime to that time"),
             // Member selection for -x/-t is not supported yet, so refuse it there.
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")
                 .conflicts_with_all(["extract", "list"])

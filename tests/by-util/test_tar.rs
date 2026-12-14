@@ -807,6 +807,289 @@ fn test_create_absolute_path() {
         .stdout_contains(expected_trimmed_path);
 }
 
+// --mtime and --clamp-mtime. Expected times are GNU tar 1.35's.
+
+/// Sets the mtime of the file or directory `path` to `secs` after the epoch.
+fn set_mtime_secs(path: &std::path::Path, secs: u64) {
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(path).unwrap();
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .access_mode(0x0100) // FILE_WRITE_ATTRIBUTES
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(path)
+            .unwrap()
+    };
+    file.set_modified(time).unwrap();
+}
+
+/// The name (without a trailing slash) and mtime of every entry of `archive`,
+/// read from the header bytes.
+fn archived_mtimes(archive: Vec<u8>) -> Vec<(String, u64)> {
+    let mut archive = TarRsArchive::new(Cursor::new(archive));
+    archive
+        .entries()
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.path().unwrap().display().to_string();
+            let mtime = entry.header().mtime().unwrap();
+            (name.trim_end_matches('/').to_string(), mtime)
+        })
+        .collect()
+}
+
+/// Creates `a` (2020), `b` (2030), `c` (2000) and `d/`, `d/e` (2030).
+fn create_mtime_fixture(at: &uutests::util::AtPath) {
+    at.write("a", "aaa");
+    at.write("b", "bbb");
+    at.write("c", "ccc");
+    at.mkdir("d");
+    at.write("d/e", "eee");
+    set_mtime_secs(&at.plus("a"), 1_577_836_800); // 2020-01-01 00:00:00 UTC
+    set_mtime_secs(&at.plus("b"), 1_893_456_000); // 2030-01-01 00:00:00 UTC
+    set_mtime_secs(&at.plus("c"), 946_684_800); // 2000-01-01 00:00:00 UTC
+    set_mtime_secs(&at.plus("d/e"), 1_893_456_000);
+    set_mtime_secs(&at.plus("d"), 1_893_456_000);
+}
+
+#[test]
+fn test_create_mtime_sets_every_entry() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    create_mtime_fixture(&at);
+
+    // `--mtime @N` in the separate-value form, as dpkg-deb passes it.
+    ucmd.args(&[
+        "--mtime",
+        "@1000000000",
+        "-cf",
+        "out.tar",
+        "a",
+        "b",
+        "c",
+        "d",
+    ])
+    .succeeds()
+    .no_output();
+
+    assert_eq!(
+        archived_mtimes(at.read_bytes("out.tar")),
+        [
+            ("a", 1_000_000_000),
+            ("b", 1_000_000_000),
+            ("c", 1_000_000_000),
+            ("d", 1_000_000_000),
+            ("d/e", 1_000_000_000),
+        ]
+        .map(|(name, mtime)| (name.to_string(), mtime))
+    );
+}
+
+#[test]
+fn test_create_clamp_mtime_lowers_only_newer_entries() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    create_mtime_fixture(&at);
+
+    ucmd.args(&[
+        "--mtime=@1500000000",
+        "--clamp-mtime",
+        "-cf",
+        "out.tar",
+        "a",
+        "b",
+        "c",
+        "d",
+    ])
+    .succeeds()
+    .no_output();
+
+    // Only c is older than 2017-07-14 02:40:00 UTC, so only c keeps its mtime.
+    assert_eq!(
+        archived_mtimes(at.read_bytes("out.tar")),
+        [
+            ("a", 1_500_000_000),
+            ("b", 1_500_000_000),
+            ("c", 946_684_800),
+            ("d", 1_500_000_000),
+            ("d/e", 1_500_000_000),
+        ]
+        .map(|(name, mtime)| (name.to_string(), mtime))
+    );
+}
+
+#[test]
+fn test_create_clamp_mtime_keeps_entries_older_than_mtime() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    create_mtime_fixture(&at);
+
+    ucmd.args(&[
+        "--mtime=@2000000000",
+        "--clamp-mtime",
+        "-cf",
+        "out.tar",
+        "a",
+        "b",
+        "c",
+        "d",
+    ])
+    .succeeds()
+    .no_output();
+
+    assert_eq!(
+        archived_mtimes(at.read_bytes("out.tar")),
+        [
+            ("a", 1_577_836_800),
+            ("b", 1_893_456_000),
+            ("c", 946_684_800),
+            ("d", 1_893_456_000),
+            ("d/e", 1_893_456_000),
+        ]
+        .map(|(name, mtime)| (name.to_string(), mtime))
+    );
+}
+
+#[test]
+fn test_create_mtime_from_file() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    create_mtime_fixture(&at);
+    at.write("ref", "ref");
+    set_mtime_secs(&at.plus("ref"), 1_200_000_000); // 2008-01-10 21:20:00 UTC
+
+    // A name starting with "." is a file whose mtime is used, not a date.
+    ucmd.args(&["--mtime=./ref", "-cf", "out.tar", "a", "b", "c", "d"])
+        .succeeds()
+        .no_output();
+
+    assert_eq!(
+        archived_mtimes(at.read_bytes("out.tar")),
+        [
+            ("a", 1_200_000_000),
+            ("b", 1_200_000_000),
+            ("c", 1_200_000_000),
+            ("d", 1_200_000_000),
+            ("d/e", 1_200_000_000),
+        ]
+        .map(|(name, mtime)| (name.to_string(), mtime))
+    );
+}
+
+#[test]
+fn test_create_clamp_mtime_from_file() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    create_mtime_fixture(&at);
+    at.write("ref", "ref");
+    set_mtime_secs(&at.plus("ref"), 1_200_000_000);
+
+    ucmd.args(&[
+        "--mtime=./ref",
+        "--clamp-mtime",
+        "-cf",
+        "out.tar",
+        "a",
+        "b",
+        "c",
+        "d",
+    ])
+    .succeeds()
+    .no_output();
+
+    assert_eq!(
+        archived_mtimes(at.read_bytes("out.tar")),
+        [
+            ("a", 1_200_000_000),
+            ("b", 1_200_000_000),
+            ("c", 946_684_800),
+            ("d", 1_200_000_000),
+            ("d/e", 1_200_000_000),
+        ]
+        .map(|(name, mtime)| (name.to_string(), mtime))
+    );
+}
+
+#[test]
+fn test_mtime_epoch_forms_are_truncated_to_whole_seconds() {
+    // GNU tar: "@+5" and "@ 5" are 5, and "@1.999" is 1 (fraction dropped).
+    for (value, expected) in [("@+5", 5), ("@ 5", 5), ("@1.999", 1)] {
+        let (at, mut ucmd) = at_and_ucmd!();
+        at.write("a", "a");
+        ucmd.args(&[
+            format!("--mtime={value}"),
+            "-cf".to_string(),
+            "out.tar".to_string(),
+            "a".to_string(),
+        ])
+        .succeeds()
+        .no_output();
+        assert_eq!(
+            archived_mtimes(at.read_bytes("out.tar")),
+            [("a".to_string(), expected)],
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn test_clamp_mtime_without_mtime_is_usage_error() {
+    // GNU tar: exit 2 for every operation, not only for -c.
+    for args in [
+        &["--clamp-mtime", "-cf", "out.tar", "a"][..],
+        &["--clamp-mtime", "-tf", "out.tar"][..],
+        &["--clamp-mtime", "-xf", "out.tar"][..],
+    ] {
+        new_ucmd!()
+            .args(args)
+            .fails()
+            .code_is(2)
+            .stderr_contains("--clamp-mtime needs a date specified using --mtime")
+            .stderr_does_not_contain("not recoverable");
+    }
+}
+
+#[test]
+fn test_mtime_without_value_is_usage_error() {
+    new_ucmd!()
+        .args(&["-cf", "out.tar", "--mtime"])
+        .fails()
+        .code_is(64)
+        .stderr_contains("a value is required for '--mtime <DATE-OR-FILE>'");
+}
+
+#[test]
+fn test_mtime_missing_file_is_error() {
+    // GNU tar: the file's name, then "Date sample file not found", exit 2.
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a", "a");
+
+    ucmd.args(&["--mtime=./nope", "-cf", "out.tar", "a"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("./nope: Cannot stat: No such file or directory")
+        .stderr_contains("Date sample file not found");
+}
+
+#[test]
+fn test_mtime_malformed_epoch_is_error() {
+    // GNU tar warns and goes on; tar fails rather than write a bogus time.
+    for value in ["@1e3", "@1.", "garbage"] {
+        let (at, mut ucmd) = at_and_ucmd!();
+        at.write("a", "a");
+        ucmd.args(&[
+            format!("--mtime={value}"),
+            "-cf".to_string(),
+            "out.tar".to_string(),
+            "a".to_string(),
+        ])
+        .fails()
+        .code_is(2)
+        .stderr_contains(format!(
+            "Substituting -9223372036854775807 for unknown date format '{value}'"
+        ));
+    }
+}
+
 // Extract operation tests
 
 #[test]

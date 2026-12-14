@@ -110,3 +110,25 @@ fn test_create_archive_sparse_file_is_regular_entry() {
         .collect();
     assert_eq!(entries, [(tar::EntryType::Regular, size)]);
 }
+
+/// Without a colon, only digits are an ID: "+0" is a name, as in GNU tar.
+#[test]
+#[cfg(unix)]
+fn test_owner_and_group_plus_sign_is_a_name_not_an_id() {
+    for value in ["+0", "+1", "+5"] {
+        let expected = Identity {
+            name: Some(value.to_string()),
+            id: None,
+        };
+        assert_eq!(parse_owner([value]).unwrap(), expected, "--owner={value}");
+        assert_eq!(parse_group([value]).unwrap(), expected, "--group={value}");
+    }
+    // A name that a user has is looked up: "root" is uid 0.
+    assert_eq!(
+        parse_owner(["root"]).unwrap(),
+        Identity {
+            name: Some("root".to_string()),
+            id: Some(0),
+        }
+    );
+}

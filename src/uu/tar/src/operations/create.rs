@@ -24,6 +24,10 @@ pub struct CreateOptions {
     /// Whether to recurse into directories
     pub recursive: bool,
     pub compression: CompressionMode,
+    /// The owner every entry gets (`--owner`)
+    pub owner: Identity,
+    /// The group every entry gets (`--group`)
+    pub group: Identity,
 }
 
 impl Default for CreateOptions {
@@ -33,8 +37,165 @@ impl Default for CreateOptions {
             verbose: false,
             recursive: true,
             compression: CompressionMode::None,
+            owner: Identity::default(),
+            group: Identity::default(),
         }
     }
+}
+
+/// The owner or group `--owner` or `--group` sets. `None` parts keep the file's own.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Identity {
+    /// The user or group name; empty when the ID has no name in the database
+    pub name: Option<String>,
+    /// The numeric ID
+    pub id: Option<u32>,
+}
+
+/// The ID that keeps each file's own ID, as in GNU tar 1.35.
+const KEEP_FILE_ID: u32 = u32::MAX;
+
+/// The longest name GNU tar writes; a longer one is cut.
+const MAX_NAME_LEN: usize = 31;
+
+/// One parsed `--owner` or `--group` value.
+enum Value {
+    /// `NAME` or `NAME:ID`, with the ID looked up from the name when absent
+    Named { name: String, id: Option<u32> },
+    /// `:ID` or a plain number, with the name looked up from the ID
+    Id(u32),
+}
+
+/// The owner from the values of the `--owner` options, in order.
+pub fn parse_owner<'a>(values: impl IntoIterator<Item = &'a str>) -> Result<Identity, TarError> {
+    identity_from_values(values, user_id_of, user_name_of)
+}
+
+/// The group from the values of the `--group` options, in order.
+pub fn parse_group<'a>(values: impl IntoIterator<Item = &'a str>) -> Result<Identity, TarError> {
+    identity_from_values(values, group_id_of, group_name_of)
+}
+
+/// Applies each value in order; a later ID-only value keeps the earlier name.
+fn identity_from_values<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+    id_of: impl Fn(&str) -> Option<u32>,
+    name_of: impl Fn(u32) -> Option<String>,
+) -> Result<Identity, TarError> {
+    let mut identity = Identity::default();
+    for value in values {
+        match parse_value(value)? {
+            Value::Named { name, id } => {
+                identity.id = match id {
+                    Some(KEEP_FILE_ID) => None,
+                    Some(id) => Some(id),
+                    None => id_of(&name),
+                };
+                identity.name = Some(name);
+            }
+            Value::Id(KEEP_FILE_ID) => identity.id = None,
+            Value::Id(id) => {
+                identity.id = Some(id);
+                if identity.name.is_none() {
+                    identity.name = Some(name_of(id).unwrap_or_default());
+                }
+            }
+        }
+    }
+    Ok(identity)
+}
+
+/// Parses `NAME`, `ID`, `NAME:ID`, `:ID` or an empty value, as GNU tar does.
+fn parse_value(value: &str) -> Result<Value, TarError> {
+    let invalid = |text: &str| TarError::InvalidOwnerOrGroupId {
+        value: text.to_string(),
+    };
+    Ok(match value.split_once(':') {
+        Some((name, id_text)) => {
+            let id = parse_colon_id(id_text).ok_or_else(|| invalid(id_text))?;
+            if name.is_empty() {
+                Value::Id(id)
+            } else {
+                Value::Named {
+                    name: name.to_string(),
+                    id: Some(id),
+                }
+            }
+        }
+        None if is_decimal(value) => Value::Id(parse_decimal(value).ok_or_else(|| invalid(value))?),
+        None => Value::Named {
+            name: value.to_string(),
+            id: None,
+        },
+    })
+}
+
+/// The ID after the colon of `NAME:ID`, read as GNU tar reads it.
+fn parse_colon_id(text: &str) -> Option<u32> {
+    let text = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    parse_decimal(text.strip_prefix('+').unwrap_or(text))
+}
+
+/// `text` as a decimal ID, if it is only decimal digits and fits in 32 bits.
+fn parse_decimal(text: &str) -> Option<u32> {
+    if is_decimal(text) {
+        text.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn is_decimal(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The ID of the user named `name`. Unlike uucore's lookup, "+5" is not ID 5.
+#[cfg(unix)]
+fn user_id_of(name: &str) -> Option<u32> {
+    use uucore::entries::{Locate, Passwd};
+
+    let user = Passwd::locate(name).ok()?;
+    (name.parse::<u32>().is_err() || user.name == name).then_some(user.uid)
+}
+
+#[cfg(unix)]
+fn user_name_of(id: u32) -> Option<String> {
+    uucore::entries::uid2usr(id).ok()
+}
+
+/// The ID of the group named `name`, looked up as [`user_id_of`] does.
+#[cfg(unix)]
+fn group_id_of(name: &str) -> Option<u32> {
+    use uucore::entries::{Group, Locate};
+
+    let group = Group::locate(name).ok()?;
+    (name.parse::<u32>().is_err() || group.name == name).then_some(group.gid)
+}
+
+#[cfg(unix)]
+fn group_name_of(id: u32) -> Option<String> {
+    uucore::entries::gid2grp(id).ok()
+}
+
+// Without a user database, names are not looked up.
+#[cfg(not(unix))]
+fn user_id_of(_name: &str) -> Option<u32> {
+    None
+}
+
+#[cfg(not(unix))]
+fn user_name_of(_id: u32) -> Option<String> {
+    None
+}
+
+#[cfg(not(unix))]
+fn group_id_of(_name: &str) -> Option<u32> {
+    None
+}
+
+#[cfg(not(unix))]
+fn group_name_of(_id: u32) -> Option<String> {
+    None
 }
 
 /// Create a tar archive from the specified files
@@ -63,6 +224,7 @@ pub fn create_archive(
         verbose,
         recursive,
         compression,
+        ..
     } = *options;
     let output = BufWriter::new(output);
     let mut status_output = BufWriter::new(status_output);
@@ -104,11 +266,17 @@ pub fn create_archive(
         if metadata.is_dir() {
             if recursive {
                 // If it's a directory, recursively add all contents
-                append_tree(&mut builder, path, &normalized_name)
+                append_tree(&mut builder, path, &normalized_name, options)
             } else {
                 // --no-recursion: the directory entry only, named with a trailing
                 // slash like the top directory added by append_tree
-                append_entry(&mut builder, path, &normalized_name.join(""), &metadata)
+                append_entry(
+                    &mut builder,
+                    path,
+                    &normalized_name.join(""),
+                    &metadata,
+                    options,
+                )
             }
             .map_err(|e| {
                 with_io_context(e, |source| TarError::CannotAddDirectory {
@@ -118,12 +286,14 @@ pub fn create_archive(
             })?;
         } else {
             // For files and symlinks, add them directly
-            append_entry(&mut builder, path, &normalized_name, &metadata).map_err(|e| {
-                with_io_context(e, |source| TarError::CannotAddFile {
-                    path: path.to_path_buf(),
-                    source,
-                })
-            })?;
+            append_entry(&mut builder, path, &normalized_name, &metadata, options).map_err(
+                |e| {
+                    with_io_context(e, |source| TarError::CannotAddFile {
+                        path: path.to_path_buf(),
+                        source,
+                    })
+                },
+            )?;
         }
     }
 
@@ -146,6 +316,7 @@ fn append_tree<W: Write>(
     builder: &mut Builder<W>,
     src: &Path,
     name: &Path,
+    options: &CreateOptions,
 ) -> Result<(), TarError> {
     let mut stack = vec![src.to_path_buf()];
     while let Some(entry) = stack.pop() {
@@ -158,10 +329,10 @@ fn append_tree<W: Write>(
             }
             // `/` with the leading slash stripped has no name of its own.
             if entry_name != Path::new("") {
-                append_entry(builder, &entry, &entry_name, &metadata)?;
+                append_entry(builder, &entry, &entry_name, &metadata, options)?;
             }
         } else {
-            append_entry(builder, &entry, &entry_name, &metadata)?;
+            append_entry(builder, &entry, &entry_name, &metadata, options)?;
         }
     }
     Ok(())
@@ -173,15 +344,16 @@ fn append_entry<W: Write>(
     src: &Path,
     name: &Path,
     metadata: &Metadata,
+    options: &CreateOptions,
 ) -> Result<(), TarError> {
     let file_type = metadata.file_type();
     if file_type.is_file() {
         // Stat the opened file, so the size matches the data read.
         let file = fs::File::open(src)?;
-        let mut header = entry_header(&file.metadata()?);
+        let mut header = entry_header(&file.metadata()?, options)?;
         return Ok(builder.append_data(&mut header, name, file)?);
     }
-    let mut header = entry_header(metadata);
+    let mut header = entry_header(metadata, options)?;
     if file_type.is_dir() {
         builder.append_data(&mut header, name, io::empty())?;
     } else if file_type.is_symlink() {
@@ -192,11 +364,32 @@ fn append_entry<W: Write>(
     Ok(())
 }
 
-/// The header of an entry, filled from its metadata.
-fn entry_header(metadata: &Metadata) -> Header {
+/// The header of an entry, filled from its metadata, `--owner` and `--group`.
+fn entry_header(metadata: &Metadata, options: &CreateOptions) -> io::Result<Header> {
     let mut header = Header::new_gnu();
     header.set_metadata_in_mode(metadata, HeaderMode::Complete);
-    header
+    if let Some(id) = options.owner.id {
+        header.set_uid(u64::from(id));
+    }
+    if let Some(name) = &options.owner.name {
+        header.set_username(fit_name(name))?;
+    }
+    if let Some(id) = options.group.id {
+        header.set_gid(u64::from(id));
+    }
+    if let Some(name) = &options.group.name {
+        header.set_groupname(fit_name(name))?;
+    }
+    Ok(header)
+}
+
+/// `name` cut to the length of a header name field, at a character boundary.
+fn fit_name(name: &str) -> &str {
+    let mut end = name.len().min(MAX_NAME_LEN);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
 }
 
 /// Adds a FIFO or a device.

@@ -152,7 +152,8 @@ fn append_tree<W: Write>(
             }
             // `/` with the leading slash stripped has no name of its own.
             if entry_name != Path::new("") {
-                append_entry(builder, &entry, &entry_name, &metadata)?;
+                // `join("")` adds the trailing slash, if the name has none.
+                append_entry(builder, &entry, &entry_name.join(""), &metadata)?;
             }
         } else {
             append_entry(builder, &entry, &entry_name, &metadata)?;

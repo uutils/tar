@@ -822,10 +822,29 @@ fn test_create_keeps_permission_and_set_id_bits() {
         [
             ("dir/", "drwxr-x---"),
             ("dir/file", "-rw-r-----"),
-            ("dir/sub", "drwsr-x---"),
+            ("dir/sub/", "drwsr-x---"),
         ]
         .map(|(name, mode)| (name.to_string(), mode.to_string()))
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_nested_directory_names_end_with_slash() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("dir");
+    at.mkdir("dir/sub");
+    at.write("dir/sub/file", "a");
+
+    ucmd.args(&["-cf", "archive.tar", "dir"])
+        .succeeds()
+        .no_output();
+
+    new_ucmd!()
+        .args(&["-tf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is("dir/\ndir/sub/\ndir/sub/file\n");
 }
 
 // Extract operation tests

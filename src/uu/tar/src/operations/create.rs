@@ -14,15 +14,36 @@ use std::path::{self, Path, PathBuf};
 use tar::{Builder, Header, HeaderMode};
 use uucore::error::UResult;
 
+/// How `tar -c` writes an archive.
+#[derive(Clone, Debug)]
+pub struct CreateOptions {
+    /// Allow absolute paths while creating archive
+    pub allow_absolute: bool,
+    /// Whether to print verbose output during creation
+    pub verbose: bool,
+    /// Whether to recurse into directories
+    pub recursive: bool,
+    pub compression: CompressionMode,
+}
+
+impl Default for CreateOptions {
+    fn default() -> Self {
+        Self {
+            allow_absolute: false,
+            verbose: false,
+            recursive: true,
+            compression: CompressionMode::None,
+        }
+    }
+}
+
 /// Create a tar archive from the specified files
 ///
 /// # Arguments
 ///
 /// * `output` - Destination where the tar archive should be written
 /// * `files` - Slice of file paths to add to the archive
-/// * `allow_absolute` - Allow absolute paths while creating archive
-/// * `verbose` - Whether to print verbose output during creation
-/// * `recursive` - Whether to add the contents of directories, not only the directories themselves
+/// * `options` - How the archive is written
 ///
 /// # Errors
 ///
@@ -35,11 +56,14 @@ pub fn create_archive(
     output: impl Write,
     status_output: impl Write,
     files: &[&Path],
-    allow_absolute: bool,
-    verbose: bool,
-    recursive: bool,
-    compression: CompressionMode,
+    options: &CreateOptions,
 ) -> UResult<()> {
+    let CreateOptions {
+        allow_absolute,
+        verbose,
+        recursive,
+        compression,
+    } = *options;
     let output = BufWriter::new(output);
     let mut status_output = BufWriter::new(status_output);
 

@@ -31,10 +31,7 @@ fn test_create_archive_flush_failed() {
         output,
         status_output,
         &[file_path.as_path()],
-        false,
-        false,
-        true,
-        CompressionMode::None,
+        &CreateOptions::default(),
     );
     assert!(res.is_err());
 }
@@ -52,10 +49,10 @@ fn test_create_archive_gzip_flush_failed() {
         output,
         status_output,
         &[file_path.as_path()],
-        false,
-        false,
-        true,
-        CompressionMode::Gzip,
+        &CreateOptions {
+            compression: CompressionMode::Gzip,
+            ..CreateOptions::default()
+        },
     );
     assert!(res.is_err());
 }
@@ -70,10 +67,10 @@ fn test_create_archive_with_zstd() {
         fs::File::create("archive.tar.zst").unwrap(),
         io::sink(),
         &[Path::new("file.txt")],
-        false,
-        false,
-        true,
-        CompressionMode::Zstd,
+        &CreateOptions {
+            compression: CompressionMode::Zstd,
+            ..CreateOptions::default()
+        },
     )
     .unwrap();
 
@@ -98,10 +95,7 @@ fn test_create_archive_sparse_file_is_regular_entry() {
         &mut archive_bytes,
         io::sink(),
         &[Path::new("sparse")],
-        false,
-        false,
-        true,
-        CompressionMode::None,
+        &CreateOptions::default(),
     )
     .unwrap();
 

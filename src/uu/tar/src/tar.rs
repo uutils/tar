@@ -217,7 +217,12 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             ));
         }
 
-        let compression = explicit_compression.unwrap_or(CompressionMode::None);
+        let options = operations::create::CreateOptions {
+            allow_absolute,
+            verbose,
+            recursive,
+            compression: explicit_compression.unwrap_or(CompressionMode::None),
+        };
         let output_is_stdout = archive_path == Path::new("-");
         return if output_is_stdout {
             if io::stdout().is_terminal() {
@@ -225,15 +230,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             } else {
                 let output = io::stdout().lock();
                 let status_output = io::stderr();
-                operations::create::create_archive(
-                    output,
-                    status_output,
-                    &files,
-                    allow_absolute,
-                    verbose,
-                    recursive,
-                    compression,
-                )
+                operations::create::create_archive(output, status_output, &files, &options)
             }
         } else {
             let output = File::create(archive_path).map_err(|e| TarError::CannotCreateArchive {
@@ -241,15 +238,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                 source: e,
             })?;
             let status_output = io::stdout().lock();
-            operations::create::create_archive(
-                output,
-                status_output,
-                &files,
-                allow_absolute,
-                verbose,
-                recursive,
-                compression,
-            )
+            operations::create::create_archive(output, status_output, &files, &options)
         };
     }
 

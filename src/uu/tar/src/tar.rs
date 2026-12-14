@@ -276,27 +276,120 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     ))
 }
 
+/// The default for --unquote. Off on Windows, where `\` separates components.
+const UNQUOTE_BY_DEFAULT: bool = cfg!(not(windows));
+
 /// The files to archive: the operands, with the names read from each
 /// -T/--files-from list put where the option was given.
+///
+/// Each name uses the last --unquote or --no-unquote before it.
 fn files_to_archive(matches: &ArgMatches) -> UResult<Vec<PathBuf>> {
+    let mut unquote_switches: Vec<(usize, bool)> = Vec::new();
+    for (id, unquote) in [("unquote", true), ("no-unquote", false)] {
+        if let Some(indices) = matches.indices_of(id) {
+            unquote_switches.extend(indices.map(|index| (index, unquote)));
+        }
+    }
+    unquote_switches.sort_unstable();
+    let unquote_at = |name_index: usize| {
+        unquote_switches
+            .iter()
+            .take_while(|(index, _)| *index < name_index)
+            .last()
+            .map_or(UNQUOTE_BY_DEFAULT, |(_, unquote)| *unquote)
+    };
+
     let mut files: Vec<(usize, PathBuf)> = Vec::new();
     if let (Some(indices), Some(operands)) = (
         matches.indices_of("files"),
         matches.get_many::<PathBuf>("files"),
     ) {
-        files.extend(indices.zip(operands.cloned()));
+        for (index, name) in indices.zip(operands) {
+            let name = if unquote_at(index) {
+                unquote_path(name)?
+            } else {
+                name.clone()
+            };
+            files.push((index, name));
+        }
     }
     if let (Some(indices), Some(lists)) = (
         matches.indices_of("files-from"),
         matches.get_many::<PathBuf>("files-from"),
     ) {
         for (index, list) in indices.zip(lists) {
-            files.extend(read_file_list(list)?.into_iter().map(|name| (index, name)));
+            for name in read_file_list(list)? {
+                let name = if unquote_at(index) {
+                    unquote_path(&name)?
+                } else {
+                    name
+                };
+                files.push((index, name));
+            }
         }
     }
     // The sort is stable, so the names of a list keep their order.
     files.sort_by_key(|(index, _)| *index);
     Ok(files.into_iter().map(|(_, name)| name).collect())
+}
+
+/// [`unquote`] for a path. A name without a backslash is kept as it is.
+fn unquote_path(name: &Path) -> UResult<PathBuf> {
+    let bytes = name.as_os_str().as_encoded_bytes();
+    if !bytes.contains(&b'\\') {
+        return Ok(name.to_path_buf());
+    }
+    Ok(PathBuf::from(
+        uucore::os_str_from_bytes(&unquote(bytes))?.into_owned(),
+    ))
+}
+
+/// Replaces the escape sequences in a file name, as GNU tar does.
+fn unquote(name: &[u8]) -> Vec<u8> {
+    let mut unquoted = Vec::with_capacity(name.len());
+    let mut rest = name;
+    while let Some((&byte, after)) = rest.split_first() {
+        rest = after;
+        if byte != b'\\' {
+            unquoted.push(byte);
+            continue;
+        }
+        let escaped = match rest.first() {
+            Some(b'a') => Some(0x07),
+            Some(b'b') => Some(0x08),
+            Some(b'f') => Some(0x0c),
+            Some(b'n') => Some(b'\n'),
+            Some(b'r') => Some(b'\r'),
+            Some(b't') => Some(b'\t'),
+            Some(b'v') => Some(0x0b),
+            Some(b'?') => Some(0x7f),
+            Some(b'\\') => Some(b'\\'),
+            _ => None,
+        };
+        if let Some(escaped) = escaped {
+            unquoted.push(escaped);
+            rest = &rest[1..];
+            continue;
+        }
+        let digits = rest
+            .iter()
+            .take(3)
+            .take_while(|digit| (b'0'..=b'7').contains(*digit))
+            .count();
+        if digits == 0 {
+            unquoted.push(b'\\');
+            continue;
+        }
+        let (octal, after) = rest.split_at(digits);
+        unquoted.push(octal.iter().fold(0u8, |value, digit| {
+            value.wrapping_mul(8).wrapping_add(digit - b'0')
+        }));
+        rest = after;
+    }
+    if let Some(nul) = unquoted.iter().position(|&byte| byte == 0) {
+        unquoted.truncate(nul);
+    }
+    unquoted
 }
 
 /// Reads the file names listed one per line in `list`, or in standard input
@@ -356,6 +449,15 @@ pub fn uu_app() -> Command {
             // Common options
             arg!(-v --verbose "Verbosely list files processed"),
             arg!(--"no-recursion" "Avoid descending automatically in directories"),
+            // Positional, so every occurrence is kept with its index.
+            arg!(--unquote "Unquote file names that follow (default)")
+                .num_args(0)
+                .default_missing_value("true")
+                .action(ArgAction::Append),
+            arg!(--"no-unquote" "Take file names that follow literally")
+                .num_args(0)
+                .default_missing_value("true")
+                .action(ArgAction::Append),
             // Member selection for -x/-t is not supported yet, so refuse it there.
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")
                 .conflicts_with_all(["extract", "list"])

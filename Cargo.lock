@@ -759,6 +759,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "parse_datetime"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f15dc0ed203652fed0fc0e2b4de76bca160565afe16507973df55e6407b84353"
+dependencies = [
+ "jiff",
+ "num-traits",
+ "winnow",
+]
+
+[[package]]
 name = "phf_codegen"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1272,6 +1283,7 @@ dependencies = [
  "chrono",
  "clap",
  "flate2",
+ "parse_datetime",
  "tar",
  "tempfile",
  "thiserror",

@@ -692,6 +692,118 @@ fn test_extract_multiple_files() {
     assert_eq!(at.read("file2.txt"), "content2");
 }
 
+/// Writes an archive with a file and a symlink to it, both dated `ARCHIVED_MTIME`.
+#[cfg(unix)]
+fn write_archive_with_old_mtimes(at: &uutests::util::AtPath, name: &str) {
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = TarRsBuilder::new(&mut tar_bytes);
+        let mut header = TarRsHeader::new_gnu();
+        header.set_mode(0o644);
+        header.set_mtime(ARCHIVED_MTIME);
+        header.set_size(5);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "old.txt", Cursor::new("hello"))
+            .unwrap();
+
+        let mut header = TarRsHeader::new_gnu();
+        header.set_entry_type(tar_rs_crate::EntryType::Symlink);
+        header.set_mode(0o777);
+        header.set_mtime(ARCHIVED_MTIME);
+        header.set_size(0);
+        builder
+            .append_link(&mut header, "old.lnk", "old.txt")
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    at.write_bytes(name, &tar_bytes);
+}
+
+/// 2001-09-09, well before any extraction.
+#[cfg(unix)]
+const ARCHIVED_MTIME: u64 = 1_000_000_000;
+
+/// The modification time of `path`, not following a symlink, in seconds.
+#[cfg(unix)]
+fn mtime_of(at: &uutests::util::AtPath, path: &str) -> u64 {
+    std::fs::symlink_metadata(at.plus(path))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[test]
+// Creating a symlink needs privileges on Windows
+#[cfg(unix)]
+fn test_extract_restores_mtime_by_default() {
+    let at = &at_and_ucmd!().0;
+    write_archive_with_old_mtimes(at, "old.tar");
+
+    new_ucmd!()
+        .args(&["-xf", "old.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_output();
+
+    assert_eq!(mtime_of(at, "old.txt"), ARCHIVED_MTIME);
+    assert_eq!(mtime_of(at, "old.lnk"), ARCHIVED_MTIME);
+}
+
+#[test]
+// Creating a symlink needs privileges on Windows
+#[cfg(unix)]
+fn test_extract_touch() {
+    let at = &at_and_ucmd!().0;
+    write_archive_with_old_mtimes(at, "old.tar");
+
+    for (dir, args) in [
+        ("short", &["-xmf", "../old.tar"][..]),
+        ("long", &["--touch", "-xf", "../old.tar"]),
+        ("key", &["xmf", "../old.tar"]),
+    ] {
+        at.mkdir(dir);
+        // Seconds, rounded down: the file system may store whole seconds only.
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        new_ucmd!()
+            .args(args)
+            .current_dir(at.plus(dir))
+            .succeeds()
+            .no_output();
+
+        assert_eq!(at.read(&format!("{dir}/old.txt")), "hello");
+        for name in ["old.txt", "old.lnk"] {
+            assert!(
+                mtime_of(at, &format!("{dir}/{name}")) >= before,
+                "{args:?}: {name} kept the archived mtime"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_touch_ignored_without_extract() {
+    // GNU tar accepts -m with -c and -t, and ignores it.
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a.txt", "a");
+
+    ucmd.args(&["-cmf", "archive.tar", "a.txt"])
+        .succeeds()
+        .no_output();
+    new_ucmd!()
+        .args(&["-tmf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_only("a.txt\n");
+}
+
 #[test]
 fn test_list_zstd_archive() {
     let (at, mut ucmd) = at_and_ucmd!();

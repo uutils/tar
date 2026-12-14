@@ -149,7 +149,7 @@ fn test_create_archive_header_mode_is_permission_bits_only() {
         [
             ("dir/".to_string(), 0o750),
             ("dir/file".to_string(), 0o640),
-            ("dir/sub".to_string(), 0o4750),
+            ("dir/sub/".to_string(), 0o4750),
         ]
     );
 }

@@ -189,6 +189,11 @@ fn append_entry<W: Write>(
 fn entry_header(metadata: &Metadata) -> io::Result<Header> {
     let mut header = Header::new_gnu();
     header.set_metadata_in_mode(metadata, HeaderMode::Complete);
+    // GNU tar leaves the device fields empty, not octal zeros, for non-devices.
+    if let Some(gnu) = header.as_gnu_mut() {
+        gnu.dev_major = [0; 8];
+        gnu.dev_minor = [0; 8];
+    }
     // The type is in the typeflag; GNU tar keeps it out of the mode field.
     header.set_mode(header.mode()? & 0o7777);
     Ok(header)
@@ -215,12 +220,14 @@ fn append_special<W: Write>(
             path: src.to_path_buf(),
         });
     }
-    // The same major/minor split as the tar crate.
-    let rdev = metadata.rdev();
-    let major = ((rdev >> 32) & 0xffff_f000) | ((rdev >> 8) & 0x0000_0fff);
-    let minor = ((rdev >> 12) & 0xffff_ff00) | (rdev & 0x0000_00ff);
-    header.set_device_major(major as u32)?;
-    header.set_device_minor(minor as u32)?;
+    if !file_type.is_fifo() {
+        // The same major/minor split as the tar crate.
+        let rdev = metadata.rdev();
+        let major = ((rdev >> 32) & 0xffff_f000) | ((rdev >> 8) & 0x0000_0fff);
+        let minor = ((rdev >> 12) & 0xffff_ff00) | (rdev & 0x0000_00ff);
+        header.set_device_major(major as u32)?;
+        header.set_device_minor(minor as u32)?;
+    }
     Ok(builder.append_data(&mut header, name, io::empty())?)
 }
 

@@ -3,6 +3,8 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
+#[cfg(unix)]
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 use std::path::{self, PathBuf};
 
@@ -835,6 +837,295 @@ fn test_create_keeps_permission_and_set_id_bits() {
         ]
         .map(|(name, mode)| (name.to_string(), mode.to_string()))
     );
+}
+
+// --mode. Expected modes are GNU tar 1.35's.
+
+/// The stderr of a refused --mode, as GNU tar 1.35 writes it.
+#[cfg(unix)]
+const INVALID_MODE_STDERR: &str =
+    "tar: Invalid mode given on option\ntar: Error is not recoverable: exiting now\n";
+
+/// `dir` with a file, an executable, setuid file and directory, and a symlink.
+#[cfg(unix)]
+fn create_mode_tree(at: &uutests::util::AtPath) {
+    at.mkdir("dir");
+    at.write("dir/file", "a");
+    at.write("dir/run", "b");
+    at.write("dir/suid", "c");
+    at.mkdir("dir/sub");
+    at.symlink_file("file", "dir/link");
+    at.set_mode("dir", 0o777);
+    at.set_mode("dir/file", 0o666);
+    at.set_mode("dir/run", 0o700);
+    at.set_mode("dir/suid", 0o4755);
+    at.set_mode("dir/sub", 0o4750);
+}
+
+/// The mode bits that a `tar -tvf` mode column such as `drwsr-x--T` shows.
+#[cfg(unix)]
+fn listed_mode_bits(listed: &str) -> u32 {
+    let perms: Vec<char> = listed.chars().skip(1).collect();
+    let mut mode = 0;
+    for (who, special) in [0o4000, 0o2000, 0o1000].into_iter().enumerate() {
+        let shift = 6 - 3 * who;
+        if perms[3 * who] == 'r' {
+            mode |= 0o4 << shift;
+        }
+        if perms[3 * who + 1] == 'w' {
+            mode |= 0o2 << shift;
+        }
+        match perms[3 * who + 2] {
+            'x' => mode |= 0o1 << shift,
+            's' | 't' => mode |= (0o1 << shift) | special,
+            'S' | 'T' => mode |= special,
+            _ => {}
+        }
+    }
+    mode
+}
+
+/// The mode `tar -tvf` lists for each entry of `archive`, by name.
+#[cfg(unix)]
+fn listed_modes(at: &uutests::util::AtPath, archive: &str) -> BTreeMap<String, u32> {
+    list_verbose(at, archive)
+        .into_iter()
+        .map(|entry| {
+            let name = entry.name.split(" -> ").next().unwrap();
+            let name = name.trim_end_matches('/').to_string();
+            (name, listed_mode_bits(&entry.mode))
+        })
+        .collect()
+}
+
+/// Asserts the listed modes of every entry but the symlink.
+#[cfg(unix)]
+fn assert_listed_modes(at: &uutests::util::AtPath, archive: &str, expected: &[(&str, u32)]) {
+    let modes = listed_modes(at, archive);
+    for &(name, mode) in expected {
+        assert_eq!(modes.get(name), Some(&mode), "mode of {name}");
+    }
+    assert_eq!(modes.len(), expected.len() + 1, "entries: {modes:?}");
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_mode_go_minus_w_clears_group_and_other_write() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    create_mode_tree(&at);
+
+    ucmd.args(&["--mode=go-w", "-cf", "archive.tar", "dir"])
+        .succeeds()
+        .no_output();
+
+    assert_listed_modes(
+        &at,
+        "archive.tar",
+        &[
+            ("dir", 0o755),
+            ("dir/suid", 0o4755),
+            ("dir/file", 0o644),
+            ("dir/sub", 0o4750),
+            ("dir/run", 0o700),
+        ],
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_mode_a_plus_rx_capital_x_adds_execute_to_directories_and_executables_only() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    create_mode_tree(&at);
+
+    ucmd.args(&["--mode=a+rX", "-cf", "archive.tar", "dir"])
+        .succeeds()
+        .no_output();
+
+    assert_listed_modes(
+        &at,
+        "archive.tar",
+        &[
+            ("dir", 0o777),
+            ("dir/suid", 0o4755),
+            ("dir/file", 0o666),
+            ("dir/sub", 0o4755),
+            ("dir/run", 0o755),
+        ],
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_mode_octal_is_absolute_and_keeps_set_id_bits_of_directories() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    create_mode_tree(&at);
+
+    ucmd.args(&["--mode=0644", "-cf", "archive.tar", "dir"])
+        .succeeds()
+        .no_output();
+
+    assert_listed_modes(
+        &at,
+        "archive.tar",
+        &[
+            ("dir", 0o644),
+            ("dir/suid", 0o644),
+            ("dir/file", 0o644),
+            ("dir/sub", 0o4644),
+            ("dir/run", 0o644),
+        ],
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_mode_separate_value_form() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    create_mode_tree(&at);
+
+    ucmd.args(&["--mode", "0600", "-cf", "archive.tar", "dir"])
+        .succeeds()
+        .no_output();
+
+    assert_listed_modes(
+        &at,
+        "archive.tar",
+        &[
+            ("dir", 0o600),
+            ("dir/suid", 0o600),
+            ("dir/file", 0o600),
+            ("dir/sub", 0o4600),
+            ("dir/run", 0o600),
+        ],
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_mode_equals_clauses_clear_set_id_bits_of_files_only() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    create_mode_tree(&at);
+
+    ucmd.args(&["--mode=u=rwx,go=rx", "-cf", "archive.tar", "dir"])
+        .succeeds()
+        .no_output();
+
+    assert_listed_modes(
+        &at,
+        "archive.tar",
+        &[
+            ("dir", 0o755),
+            ("dir/suid", 0o755),
+            ("dir/file", 0o755),
+            ("dir/sub", 0o4755),
+            ("dir/run", 0o755),
+        ],
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_mode_a_minus_s_clears_set_id_bits() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    create_mode_tree(&at);
+
+    ucmd.args(&["--mode=a-s", "-cf", "archive.tar", "dir"])
+        .succeeds()
+        .no_output();
+
+    assert_listed_modes(
+        &at,
+        "archive.tar",
+        &[
+            ("dir", 0o777),
+            ("dir/suid", 0o755),
+            ("dir/file", 0o666),
+            ("dir/sub", 0o750),
+            ("dir/run", 0o700),
+        ],
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_mode_go_equals_empty_clears_group_and_other() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    create_mode_tree(&at);
+
+    ucmd.args(&["--mode=go=", "-cf", "archive.tar", "dir"])
+        .succeeds()
+        .no_output();
+
+    assert_listed_modes(
+        &at,
+        "archive.tar",
+        &[
+            ("dir", 0o700),
+            ("dir/suid", 0o4700),
+            ("dir/file", 0o600),
+            ("dir/sub", 0o4700),
+            ("dir/run", 0o700),
+        ],
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_mode_x_in_a_later_clause_sees_the_earlier_clause() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    create_mode_tree(&at);
+
+    ucmd.args(&["--mode=u+x,go+X", "-cf", "archive.tar", "dir"])
+        .succeeds()
+        .no_output();
+
+    assert_listed_modes(
+        &at,
+        "archive.tar",
+        &[
+            ("dir", 0o777),
+            ("dir/suid", 0o4755),
+            ("dir/file", 0o777),
+            ("dir/sub", 0o4751),
+            ("dir/run", 0o711),
+        ],
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_mode_invalid_is_refused_without_writing_archive() {
+    for spec in [
+        "u*rw", "u", "0644,u+x", "u+x,0644", "a+r,", "u+r ,g+r", "0644 ", "10755",
+    ] {
+        let (at, mut ucmd) = at_and_ucmd!();
+        create_mode_tree(&at);
+
+        ucmd.args(&[
+            format!("--mode={spec}").as_str(),
+            "-cf",
+            "archive.tar",
+            "dir",
+        ])
+        .fails()
+        .code_is(2)
+        .stderr_is(INVALID_MODE_STDERR);
+        assert!(
+            !at.file_exists("archive.tar"),
+            "archive written for {spec:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn test_list_checks_mode_like_create() {
+    let (_at, mut ucmd) = at_and_ucmd!();
+
+    ucmd.args(&["--mode=u*rw", "-tf", "archive.tar"])
+        .fails()
+        .code_is(2)
+        .stderr_is(INVALID_MODE_STDERR);
 }
 
 // Extract operation tests

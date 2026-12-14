@@ -153,3 +153,136 @@ fn test_create_archive_header_mode_is_permission_bits_only() {
         ]
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn test_mode_change_refuses_what_gnu_tar_refuses() {
+    for spec in [
+        "",
+        ",",
+        "a+r,",
+        ",a+r",
+        "a+r,,g+r",
+        " u+r",
+        "u+r ,g+r",
+        "u+ r",
+        "0644 ",
+        "064 4",
+        "0644,u+x",
+        "u+x,0644",
+        "0644,0755",
+        "644,",
+        "u",
+        "u*rw",
+        "rw+x",
+        "x",
+        "u,g+r",
+        "u+rwq",
+        "u=rw+q",
+        "10755",
+        "u+r7",
+        "0x1",
+        "8",
+        "0o644",
+    ] {
+        assert!(
+            ModeChange::parse(spec, 0o022).is_err(),
+            "{spec:?} should be refused"
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn test_mode_change_accepts_what_gnu_tar_accepts() {
+    for spec in [
+        "=",
+        "+",
+        "-",
+        "+0100",
+        "-4",
+        "00750",
+        "0000750",
+        "7777",
+        "4000",
+        "01000",
+        "+r+w",
+        "u=rw+x",
+        "ugoa+r",
+        "a+s+t",
+        "g+r,o+r",
+        "u=rwx,go=rx",
+        "0644",
+    ] {
+        assert!(
+            ModeChange::parse(spec, 0o022).is_ok(),
+            "{spec:?} should be accepted"
+        );
+    }
+}
+
+/// A clause without `ugo` is masked by the umask, as in chmod.
+#[test]
+#[cfg(unix)]
+fn test_mode_change_umask_masks_a_clause_without_who() {
+    let with_umask = ModeChange::parse("+w", 0o022).unwrap();
+    assert_eq!(with_umask.apply(0o444, false).unwrap(), 0o644);
+    let no_umask = ModeChange::parse("+w", 0).unwrap();
+    assert_eq!(no_umask.apply(0o444, false).unwrap(), 0o666);
+    let explicit = ModeChange::parse("a+w", 0o022).unwrap();
+    assert_eq!(explicit.apply(0o444, false).unwrap(), 0o666);
+    let numeric = ModeChange::parse("+0070", 0o077).unwrap();
+    assert_eq!(numeric.apply(0o444, false).unwrap(), 0o474);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_mode_change_capital_x_depends_on_directory_and_current_bits() {
+    let change = ModeChange::parse("a+X", 0).unwrap();
+    assert_eq!(change.apply(0o600, false).unwrap(), 0o600);
+    assert_eq!(change.apply(0o610, false).unwrap(), 0o711);
+    assert_eq!(change.apply(0o600, true).unwrap(), 0o711);
+    let chained = ModeChange::parse("u+x,go+X", 0).unwrap();
+    assert_eq!(chained.apply(0o600, false).unwrap(), 0o711);
+}
+
+/// A directory keeps its set-id bits unless the numeric mode has five digits.
+#[test]
+#[cfg(unix)]
+fn test_mode_change_set_id_bits_of_directories() {
+    let numeric = ModeChange::parse("0750", 0).unwrap();
+    assert_eq!(numeric.apply(0o4755, true).unwrap(), 0o4750);
+    assert_eq!(numeric.apply(0o4755, false).unwrap(), 0o750);
+    let five_digits = ModeChange::parse("00750", 0).unwrap();
+    assert_eq!(five_digits.apply(0o4755, true).unwrap(), 0o750);
+    let equals = ModeChange::parse("go=", 0).unwrap();
+    assert_eq!(equals.apply(0o4750, true).unwrap(), 0o4700);
+    assert_eq!(equals.apply(0o4750, false).unwrap(), 0o4700);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_archive_mode_field_has_no_type_bits_with_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tempdir = tempdir().unwrap();
+    let _guard = crate::operations::TestDirGuard::enter(tempdir.path());
+    fs::create_dir("dir").unwrap();
+    fs::set_permissions("dir", fs::Permissions::from_mode(0o750)).unwrap();
+
+    let mut archive_bytes = Vec::new();
+    create_archive(
+        &mut archive_bytes,
+        io::sink(),
+        &[Path::new("dir")],
+        &CreateOptions {
+            mode: Some(ModeChange::parse("go-w", 0o022).unwrap()),
+            ..CreateOptions::default()
+        },
+    )
+    .unwrap();
+
+    let mut archive = Archive::new(archive_bytes.as_slice());
+    let entry = archive.entries().unwrap().next().unwrap().unwrap();
+    assert_eq!(entry.header().mode().unwrap(), 0o750);
+}

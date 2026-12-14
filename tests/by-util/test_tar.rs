@@ -828,6 +828,160 @@ fn test_create_keeps_permission_and_set_id_bits() {
     );
 }
 
+// --mode. Expected modes are GNU tar 1.35's.
+
+/// `dir` with a file, an executable, and a setuid file and directory.
+#[cfg(unix)]
+fn create_mode_tree(at: &uutests::util::AtPath) {
+    at.mkdir("dir");
+    at.write("dir/file", "a");
+    at.write("dir/run", "b");
+    at.mkdir("dir/sub");
+    at.write("dir/suid", "c");
+    at.set_mode("dir", 0o777);
+    at.set_mode("dir/file", 0o666);
+    at.set_mode("dir/run", 0o700);
+    at.set_mode("dir/sub", 0o4750);
+    at.set_mode("dir/suid", 0o4755);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_mode() {
+    let at = &at_and_ucmd!().0;
+    create_mode_tree(at);
+
+    // The modes of dir, dir/file, dir/run, dir/sub and dir/suid.
+    for (args, expected) in [
+        (
+            &["--mode=go-w"][..],
+            [
+                "drwxr-xr-x",
+                "-rw-r--r--",
+                "-rwx------",
+                "drwsr-x---",
+                "-rwsr-xr-x",
+            ],
+        ),
+        (
+            &["--mode=a+rX"],
+            [
+                "drwxrwxrwx",
+                "-rw-rw-rw-",
+                "-rwxr-xr-x",
+                "drwsr-xr-x",
+                "-rwsr-xr-x",
+            ],
+        ),
+        (
+            &["--mode", "0644"],
+            [
+                "drw-r--r--",
+                "-rw-r--r--",
+                "-rw-r--r--",
+                "drwSr--r--",
+                "-rw-r--r--",
+            ],
+        ),
+        (
+            &["--mode=u=rwx,go=rx"],
+            [
+                "drwxr-xr-x",
+                "-rwxr-xr-x",
+                "-rwxr-xr-x",
+                "drwsr-xr-x",
+                "-rwxr-xr-x",
+            ],
+        ),
+        (
+            &["--mode", "-s"],
+            [
+                "drwxrwxrwx",
+                "-rw-rw-rw-",
+                "-rwx------",
+                "drwxr-x---",
+                "-rwxr-xr-x",
+            ],
+        ),
+        (
+            &["--mode=go="],
+            [
+                "drwx------",
+                "-rw-------",
+                "-rwx------",
+                "drws------",
+                "-rws------",
+            ],
+        ),
+        (
+            &["--mode=u+x,go+X"],
+            [
+                "drwxrwxrwx",
+                "-rwxrwxrwx",
+                "-rwx--x--x",
+                "drwsr-x--x",
+                "-rwsr-xr-x",
+            ],
+        ),
+    ] {
+        new_ucmd!()
+            .args(args)
+            .args(&["-cf", "archive.tar", "dir"])
+            .current_dir(at.as_string())
+            .succeeds()
+            .no_output();
+
+        let modes: Vec<_> = list_verbose(at, "archive.tar")
+            .into_iter()
+            .map(|entry| entry.mode)
+            .collect();
+        assert_eq!(modes, expected, "{args:?}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_mode_invalid() {
+    let at = &at_and_ucmd!().0;
+    at.write("file", "a");
+
+    for spec in ["", "u*rw", "u", "0644,u+x", "a+r,", "u+r ,g+r", "10755"] {
+        new_ucmd!()
+            .arg(format!("--mode={spec}"))
+            .args(&["-cf", "archive.tar", "file"])
+            .current_dir(at.as_string())
+            .fails()
+            .code_is(2)
+            .stderr_contains("Invalid mode given on option")
+            .stderr_contains("Error is not recoverable: exiting now");
+        assert!(!at.file_exists("archive.tar"), "{spec:?}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn test_list_refuses_invalid_mode() {
+    new_ucmd!()
+        .args(&["--mode=u*rw", "-tf", "missing.tar"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("Invalid mode given on option")
+        .stderr_does_not_contain("Cannot open");
+}
+
+#[test]
+#[cfg(not(unix))]
+fn test_create_mode_is_not_supported() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("file", "a");
+
+    ucmd.args(&["--mode=0644", "-cf", "archive.tar", "file"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("--mode is not supported on this platform");
+    assert!(!at.file_exists("archive.tar"));
+}
+
 // Extract operation tests
 
 #[test]

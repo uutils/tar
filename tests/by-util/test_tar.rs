@@ -289,6 +289,49 @@ fn test_create_files_from_errors() {
         .stderr_contains("Error is not recoverable: exiting now");
 }
 
+// Windows does not allow backslashes or control characters in file names.
+#[cfg(unix)]
+#[test]
+fn test_create_unquotes_names() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    for name in ["a\tb", "a\\b", "A", "q\\q", "end\\"] {
+        at.touch(name);
+    }
+    at.write("list", "a\\tb\n\\101\nA\\0junk\nq\\q\nend\\\n");
+
+    ucmd.args(&["-cf", "archive.tar", "a\\\\b", "-T", "list", "\\101"])
+        .succeeds()
+        .no_output();
+
+    new_ucmd!()
+        .args(&["-tf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is("a\\b\na\tb\nA\nA\nq\\q\nend\\\nA\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_create_no_unquote_is_positional() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    for name in ["a\\tb", "a\tb", "\\101", "A"] {
+        at.touch(name);
+    }
+    at.write("list1", "a\\tb\n\\101\n");
+    at.write("list2", "a\\tb\n\\101\n");
+
+    ucmd.args(&["-cf", "archive.tar", "a\\tb", "--no-unquote", "-T", "list1"])
+        .args(&["\\101", "--unquote", "\\101", "-T", "list2"])
+        .succeeds()
+        .no_output();
+
+    new_ucmd!()
+        .args(&["-tf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is("a\tb\na\\tb\n\\101\n\\101\nA\na\tb\nA\n");
+}
+
 #[test]
 fn test_files_from_rejected_without_create() {
     // Selecting members with -T is not supported yet, so it is refused

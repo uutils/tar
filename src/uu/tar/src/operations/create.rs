@@ -178,10 +178,10 @@ fn append_entry<W: Write>(
     if file_type.is_file() {
         // Stat the opened file, so the size matches the data read.
         let file = fs::File::open(src)?;
-        let mut header = entry_header(&file.metadata()?);
+        let mut header = entry_header(&file.metadata()?)?;
         return Ok(builder.append_data(&mut header, name, file)?);
     }
-    let mut header = entry_header(metadata);
+    let mut header = entry_header(metadata)?;
     if file_type.is_dir() {
         builder.append_data(&mut header, name, io::empty())?;
     } else if file_type.is_symlink() {
@@ -193,10 +193,12 @@ fn append_entry<W: Write>(
 }
 
 /// The header of an entry, filled from its metadata.
-fn entry_header(metadata: &Metadata) -> Header {
+fn entry_header(metadata: &Metadata) -> io::Result<Header> {
     let mut header = Header::new_gnu();
     header.set_metadata_in_mode(metadata, HeaderMode::Complete);
-    header
+    // The type is in the typeflag; GNU tar keeps it out of the mode field.
+    header.set_mode(header.mode()? & 0o7777);
+    Ok(header)
 }
 
 /// Adds a FIFO or a device.

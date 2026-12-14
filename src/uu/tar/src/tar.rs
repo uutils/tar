@@ -136,16 +136,24 @@ fn mtime_option(matches: &ArgMatches) -> UResult<operations::create::MtimeChange
     }
 }
 
-/// The time of a `--mtime` value: `@N`, or the mtime of a file named `/...` or `....`.
+/// The time of a `--mtime` value: `@N`, the mtime of a file whose name starts
+/// with `/` or `.`, or a date string.
 fn parse_mtime(value: &Path) -> UResult<u64> {
     let text = value.to_string_lossy();
+    // GNU tar reads "" as midnight today, which is not supported yet.
+    if text.is_empty() {
+        return Err(unknown_date_format(&text));
+    }
     if let Some(epoch) = text.strip_prefix('@') {
         return parse_epoch(epoch).ok_or_else(|| unknown_date_format(&text));
     }
     if text.starts_with(['/', '.']) {
         return file_mtime(value);
     }
-    Err(unknown_date_format(&text))
+    let seconds = parse_datetime::parse_datetime(&*text)
+        .map_err(|_| unknown_date_format(&text))?
+        .unix_epoch_second();
+    u64::try_from(seconds).map_err(|_| before_epoch(&text))
 }
 
 /// The `N` of an `@N` value, read as GNU tar reads it.
@@ -178,21 +186,18 @@ fn file_mtime(path: &Path) -> UResult<u64> {
     let modified = metadata.modified().map_err(TarError::Io)?;
     let since_epoch = modified
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| {
-            usage_error(
-                2,
-                format!("{}: mtime before 1970 is not supported", path.display()),
-            )
-        })?;
+        .map_err(|_| before_epoch(&path.display().to_string()))?;
     Ok(since_epoch.as_secs())
+}
+
+/// The error for a time before 1970, which tar cannot write yet (GNU tar can).
+fn before_epoch(name: &str) -> Box<dyn uucore::error::UError> {
+    usage_error(2, format!("{name}: mtime before 1970 is not supported"))
 }
 
 /// The error for a `--mtime` value that is not a time.
 fn unknown_date_format(text: &str) -> Box<dyn uucore::error::UError> {
-    usage_error(
-        2,
-        format!("Substituting -9223372036854775807 for unknown date format '{text}'"),
-    )
+    usage_error(2, format!("unknown date format '{text}'"))
 }
 
 /// Builds a usage error with the given exit status. Like GNU tar, it is not

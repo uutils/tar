@@ -593,17 +593,6 @@ fn list_verbose(at: &uutests::util::AtPath, archive: &str) -> Vec<ListedEntry> {
     entries
 }
 
-/// `secs` after the epoch as [`list_verbose`] shows it: to the minute, in UTC.
-#[cfg(unix)]
-fn listed_time(secs: i64) -> String {
-    use chrono::TimeZone;
-    chrono::Utc
-        .timestamp_opt(secs, 0)
-        .unwrap()
-        .format("%Y-%m-%d %H:%M")
-        .to_string()
-}
-
 #[test]
 #[cfg(unix)]
 fn test_create_entries_keep_their_metadata() {
@@ -807,7 +796,7 @@ fn test_create_absolute_path() {
         .stdout_contains(expected_trimmed_path);
 }
 
-// --mtime and --clamp-mtime. Expected times are GNU tar 1.35's.
+// --mtime and --clamp-mtime. Expected times are GNU tar 1.35's, to the minute.
 
 /// Sets the mtime of the file or directory `path` to `secs` after the epoch.
 fn set_mtime_secs(path: &std::path::Path, secs: u64) {
@@ -826,20 +815,47 @@ fn set_mtime_secs(path: &std::path::Path, secs: u64) {
     file.set_modified(time).unwrap();
 }
 
-/// The name (without a trailing slash) and mtime of every entry of `archive`,
-/// read from the header bytes.
-fn archived_mtimes(archive: Vec<u8>) -> Vec<(String, u64)> {
-    let mut archive = TarRsArchive::new(Cursor::new(archive));
-    archive
-        .entries()
-        .unwrap()
-        .map(|entry| {
-            let entry = entry.unwrap();
-            let name = entry.path().unwrap().display().to_string();
-            let mtime = entry.header().mtime().unwrap();
+/// The (name, mtime) pairs `tar -tvf` lists for `archive`, sorted by name.
+fn listed_mtimes(at: &uutests::util::AtPath, archive: &str) -> Vec<(String, String)> {
+    let result = new_ucmd!()
+        // chrono reads TZ on Unix only
+        .env("TZ", "UTC0")
+        .args(&["-tvf", archive])
+        .current_dir(at.as_string())
+        .succeeds();
+    let mut entries: Vec<(String, String)> = result
+        .stdout_str()
+        .lines()
+        .map(|line| {
+            // mode, owner/group, size, date, time, then the name
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let name = fields[5..].join(" ");
+            let mtime = format!("{} {}", fields[3], fields[4]);
             (name.trim_end_matches('/').to_string(), mtime)
         })
-        .collect()
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// `secs` after the epoch as `tar -tvf` lists it (local time on Windows).
+fn listed_time(secs: i64) -> String {
+    use chrono::TimeZone;
+    #[cfg(unix)]
+    let time = chrono::Utc.timestamp_opt(secs, 0).unwrap();
+    #[cfg(not(unix))]
+    let time = chrono::Local.timestamp_opt(secs, 0).unwrap();
+    time.format("%Y-%m-%d %H:%M").to_string()
+}
+
+/// What [`listed_mtimes`] should return for these mtimes in seconds.
+fn expected_mtimes(expected: &[(&str, i64)]) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = expected
+        .iter()
+        .map(|&(name, secs)| (name.to_string(), listed_time(secs)))
+        .collect();
+    entries.sort();
+    entries
 }
 
 /// Creates `a` (2020), `b` (2030), `c` (2000) and `d/`, `d/e` (2030).
@@ -876,15 +892,14 @@ fn test_create_mtime_sets_every_entry() {
     .no_output();
 
     assert_eq!(
-        archived_mtimes(at.read_bytes("out.tar")),
-        [
+        listed_mtimes(&at, "out.tar"),
+        expected_mtimes(&[
             ("a", 1_000_000_000),
             ("b", 1_000_000_000),
             ("c", 1_000_000_000),
             ("d", 1_000_000_000),
             ("d/e", 1_000_000_000),
-        ]
-        .map(|(name, mtime)| (name.to_string(), mtime))
+        ])
     );
 }
 
@@ -908,15 +923,14 @@ fn test_create_clamp_mtime_lowers_only_newer_entries() {
 
     // Only c is older than 2017-07-14 02:40:00 UTC, so only c keeps its mtime.
     assert_eq!(
-        archived_mtimes(at.read_bytes("out.tar")),
-        [
+        listed_mtimes(&at, "out.tar"),
+        expected_mtimes(&[
             ("a", 1_500_000_000),
             ("b", 1_500_000_000),
             ("c", 946_684_800),
             ("d", 1_500_000_000),
             ("d/e", 1_500_000_000),
-        ]
-        .map(|(name, mtime)| (name.to_string(), mtime))
+        ])
     );
 }
 
@@ -939,15 +953,14 @@ fn test_create_clamp_mtime_keeps_entries_older_than_mtime() {
     .no_output();
 
     assert_eq!(
-        archived_mtimes(at.read_bytes("out.tar")),
-        [
+        listed_mtimes(&at, "out.tar"),
+        expected_mtimes(&[
             ("a", 1_577_836_800),
             ("b", 1_893_456_000),
             ("c", 946_684_800),
             ("d", 1_893_456_000),
             ("d/e", 1_893_456_000),
-        ]
-        .map(|(name, mtime)| (name.to_string(), mtime))
+        ])
     );
 }
 
@@ -964,15 +977,14 @@ fn test_create_mtime_from_file() {
         .no_output();
 
     assert_eq!(
-        archived_mtimes(at.read_bytes("out.tar")),
-        [
+        listed_mtimes(&at, "out.tar"),
+        expected_mtimes(&[
             ("a", 1_200_000_000),
             ("b", 1_200_000_000),
             ("c", 1_200_000_000),
             ("d", 1_200_000_000),
             ("d/e", 1_200_000_000),
-        ]
-        .map(|(name, mtime)| (name.to_string(), mtime))
+        ])
     );
 }
 
@@ -997,22 +1009,21 @@ fn test_create_clamp_mtime_from_file() {
     .no_output();
 
     assert_eq!(
-        archived_mtimes(at.read_bytes("out.tar")),
-        [
+        listed_mtimes(&at, "out.tar"),
+        expected_mtimes(&[
             ("a", 1_200_000_000),
             ("b", 1_200_000_000),
             ("c", 946_684_800),
             ("d", 1_200_000_000),
             ("d/e", 1_200_000_000),
-        ]
-        .map(|(name, mtime)| (name.to_string(), mtime))
+        ])
     );
 }
 
 #[test]
-fn test_mtime_epoch_forms_are_truncated_to_whole_seconds() {
-    // GNU tar: "@+5" and "@ 5" are 5, and "@1.999" is 1 (fraction dropped).
-    for (value, expected) in [("@+5", 5), ("@ 5", 5), ("@1.999", 1)] {
+fn test_mtime_epoch_forms() {
+    // The fraction is dropped: "@119.9" is 00:01, not 00:02.
+    for (value, expected) in [("@+300", 300), ("@ 300", 300), ("@119.9", 119)] {
         let (at, mut ucmd) = at_and_ucmd!();
         at.write("a", "a");
         ucmd.args(&[
@@ -1024,11 +1035,81 @@ fn test_mtime_epoch_forms_are_truncated_to_whole_seconds() {
         .succeeds()
         .no_output();
         assert_eq!(
-            archived_mtimes(at.read_bytes("out.tar")),
-            [("a".to_string(), expected)],
+            listed_mtimes(&at, "out.tar"),
+            expected_mtimes(&[("a", expected)]),
             "{value}"
         );
     }
+}
+
+#[test]
+fn test_mtime_date_string() {
+    // Values from GNU tar 1.35 with TZ=UTC; fractions are dropped.
+    for (value, expected) in [
+        ("2001-09-09 01:46:40 UTC", 1_000_000_000),
+        ("2008-01-10T21:20:00Z", 1_200_000_000),
+        ("2001-09-09 03:46:40 +0200", 1_000_000_000),
+        ("2001-09-09 01:46:59.999 UTC", 1_000_000_019),
+    ] {
+        let (at, mut ucmd) = at_and_ucmd!();
+        at.write("a", "a");
+        ucmd.args(&[
+            format!("--mtime={value}"),
+            "-cf".to_string(),
+            "out.tar".to_string(),
+            "a".to_string(),
+        ])
+        .succeeds()
+        .no_output();
+        assert_eq!(
+            listed_mtimes(&at, "out.tar"),
+            expected_mtimes(&[("a", expected)]),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn test_mtime_before_epoch_is_error() {
+    // GNU tar writes a negative mtime; tar doesn't support that yet.
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a", "a");
+
+    ucmd.args(&["--mtime", "1969-12-31 23:59:59 UTC", "-cf", "out.tar", "a"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("mtime before 1970 is not supported");
+}
+
+#[test]
+fn test_create_clamp_mtime_from_date_string() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    create_mtime_fixture(&at);
+
+    ucmd.args(&[
+        "--mtime",
+        "2017-07-14 02:40:00 UTC",
+        "--clamp-mtime",
+        "-cf",
+        "out.tar",
+        "a",
+        "b",
+        "c",
+        "d",
+    ])
+    .succeeds()
+    .no_output();
+
+    assert_eq!(
+        listed_mtimes(&at, "out.tar"),
+        expected_mtimes(&[
+            ("a", 1_500_000_000),
+            ("b", 1_500_000_000),
+            ("c", 946_684_800),
+            ("d", 1_500_000_000),
+            ("d/e", 1_500_000_000),
+        ])
+    );
 }
 
 #[test]
@@ -1073,7 +1154,7 @@ fn test_mtime_missing_file_is_error() {
 #[test]
 fn test_mtime_malformed_epoch_is_error() {
     // GNU tar warns and goes on; tar fails rather than write a bogus time.
-    for value in ["@1e3", "@1.", "garbage"] {
+    for value in ["", "@1e3", "@1.", "garbage"] {
         let (at, mut ucmd) = at_and_ucmd!();
         at.write("a", "a");
         ucmd.args(&[
@@ -1084,9 +1165,7 @@ fn test_mtime_malformed_epoch_is_error() {
         ])
         .fails()
         .code_is(2)
-        .stderr_contains(format!(
-            "Substituting -9223372036854775807 for unknown date format '{value}'"
-        ));
+        .stderr_contains(format!("unknown date format '{value}'"));
     }
 }
 

@@ -7,11 +7,11 @@ use crate::compression::ArchiveWriter;
 use crate::errors::{finish_after_previous_errors, report_recoverable, TarError};
 use crate::CompressionMode;
 use std::collections::VecDeque;
-use std::fs;
-use std::io::{BufWriter, Write};
+use std::fs::{self, Metadata};
+use std::io::{self, BufWriter, Write};
 use std::path::Component::{self, ParentDir, Prefix, RootDir};
 use std::path::{self, Path, PathBuf};
-use tar::Builder;
+use tar::{Builder, Header, HeaderMode};
 use uucore::error::UResult;
 
 /// Create a tar archive from the specified files
@@ -47,9 +47,6 @@ pub fn create_archive(
     let writer = ArchiveWriter::new(output, compression)?;
     let mut builder = Builder::new(writer);
     builder.preserve_absolute(allow_absolute);
-    // Like GNU tar without -h/--dereference, archive symlinks as symlinks,
-    // both for operands and for entries found inside directories.
-    builder.follow_symlinks(false);
 
     // Set when an operand could not be archived but the rest were, so that tar
     // ends with "Exiting with failure status due to previous errors" like GNU tar.
@@ -82,24 +79,26 @@ pub fn create_archive(
         if metadata.is_dir() {
             if recursive {
                 // If it's a directory, recursively add all contents
-                builder.append_dir_all(normalized_name, path)
+                append_tree(&mut builder, path, &normalized_name)
             } else {
                 // --no-recursion: the directory entry only, named with a trailing
-                // slash like the top directory added by append_dir_all
-                builder.append_dir(normalized_name.join(""), path)
+                // slash like the top directory added by append_tree
+                append_entry(&mut builder, path, &normalized_name.join(""), &metadata)
             }
-            .map_err(|e| TarError::CannotAddDirectory {
-                path: path.to_path_buf(),
-                source: e,
+            .map_err(|e| {
+                with_io_context(e, |source| TarError::CannotAddDirectory {
+                    path: path.to_path_buf(),
+                    source,
+                })
             })?;
         } else {
             // For files and symlinks, add them directly
-            builder
-                .append_path_with_name(path, normalized_name)
-                .map_err(|e| TarError::CannotAddFile {
+            append_entry(&mut builder, path, &normalized_name, &metadata).map_err(|e| {
+                with_io_context(e, |source| TarError::CannotAddFile {
                     path: path.to_path_buf(),
-                    source: e,
-                })?;
+                    source,
+                })
+            })?;
         }
     }
 
@@ -114,6 +113,114 @@ pub fn create_archive(
         return finish_after_previous_errors();
     }
     Ok(())
+}
+
+/// Adds `src` and everything below it, `src` itself named `name/`, without
+/// following symlinks.
+fn append_tree<W: Write>(
+    builder: &mut Builder<W>,
+    src: &Path,
+    name: &Path,
+) -> Result<(), TarError> {
+    let mut stack = vec![src.to_path_buf()];
+    while let Some(entry) = stack.pop() {
+        let entry_name = name.join(entry.strip_prefix(src).unwrap_or(&entry));
+        let metadata = entry.symlink_metadata()?;
+        if metadata.is_dir() {
+            for child in fs::read_dir(&entry)? {
+                stack.push(child?.path());
+            }
+            // `/` with the leading slash stripped has no name of its own.
+            if entry_name != Path::new("") {
+                append_entry(builder, &entry, &entry_name, &metadata)?;
+            }
+        } else {
+            append_entry(builder, &entry, &entry_name, &metadata)?;
+        }
+    }
+    Ok(())
+}
+
+/// Adds one entry under `name`. `metadata` is the entry's own, not its target's.
+fn append_entry<W: Write>(
+    builder: &mut Builder<W>,
+    src: &Path,
+    name: &Path,
+    metadata: &Metadata,
+) -> Result<(), TarError> {
+    let file_type = metadata.file_type();
+    if file_type.is_file() {
+        // Stat the opened file, so the size matches the data read.
+        let file = fs::File::open(src)?;
+        let mut header = entry_header(&file.metadata()?);
+        return Ok(builder.append_data(&mut header, name, file)?);
+    }
+    let mut header = entry_header(metadata);
+    if file_type.is_dir() {
+        builder.append_data(&mut header, name, io::empty())?;
+    } else if file_type.is_symlink() {
+        builder.append_link(&mut header, name, fs::read_link(src)?)?;
+    } else {
+        append_special(builder, header, src, name, metadata)?;
+    }
+    Ok(())
+}
+
+fn entry_header(metadata: &Metadata) -> Header {
+    let mut header = Header::new_gnu();
+    header.set_metadata_in_mode(metadata, HeaderMode::Complete);
+    header
+}
+
+#[cfg(unix)]
+fn append_special<W: Write>(
+    builder: &mut Builder<W>,
+    mut header: Header,
+    src: &Path,
+    name: &Path,
+    metadata: &Metadata,
+) -> Result<(), TarError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let file_type = metadata.file_type();
+    if file_type.is_socket() {
+        return Err(TarError::CannotArchiveSocket {
+            path: src.to_path_buf(),
+        });
+    }
+    if !(file_type.is_fifo() || file_type.is_char_device() || file_type.is_block_device()) {
+        return Err(TarError::UnknownFileType {
+            path: src.to_path_buf(),
+        });
+    }
+    // The same major/minor split as the tar crate.
+    let rdev = metadata.rdev();
+    let major = ((rdev >> 32) & 0xffff_f000) | ((rdev >> 8) & 0x0000_0fff);
+    let minor = ((rdev >> 12) & 0xffff_ff00) | (rdev & 0x0000_00ff);
+    header.set_device_major(major as u32)?;
+    header.set_device_minor(minor as u32)?;
+    Ok(builder.append_data(&mut header, name, io::empty())?)
+}
+
+#[cfg(not(unix))]
+fn append_special<W: Write>(
+    _builder: &mut Builder<W>,
+    _header: Header,
+    src: &Path,
+    _name: &Path,
+    _metadata: &Metadata,
+) -> Result<(), TarError> {
+    Err(TarError::UnknownFileType {
+        path: src.to_path_buf(),
+    })
+}
+
+/// Wraps an I/O error with `context`. tar's own errors already name the file.
+fn with_io_context(err: TarError, context: impl FnOnce(io::Error) -> TarError) -> TarError {
+    match err {
+        TarError::Io(source) => context(source),
+        err => err,
+    }
 }
 
 fn print_verbose_tree(status_output: &mut impl Write, path: &Path, recursive: bool) -> UResult<()> {

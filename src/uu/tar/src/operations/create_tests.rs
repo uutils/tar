@@ -84,3 +84,35 @@ fn test_create_archive_with_zstd() {
     let entry = entries.next().unwrap().unwrap();
     assert_eq!(entry.path().unwrap().to_str(), Some("file.txt"));
 }
+
+/// `tar -tvf` lists a GNU sparse entry like a regular one, so the type is read here.
+#[test]
+fn test_create_archive_sparse_file_is_regular_entry() {
+    let tempdir = tempdir().unwrap();
+    let _guard = crate::operations::TestDirGuard::enter(tempdir.path());
+    let size = 1024 * 1024;
+    fs::File::create("sparse").unwrap().set_len(size).unwrap();
+
+    let mut archive_bytes = Vec::new();
+    create_archive(
+        &mut archive_bytes,
+        io::sink(),
+        &[Path::new("sparse")],
+        false,
+        false,
+        true,
+        CompressionMode::None,
+    )
+    .unwrap();
+
+    let mut archive = Archive::new(archive_bytes.as_slice());
+    let entries: Vec<_> = archive
+        .entries()
+        .unwrap()
+        .map(|entry| {
+            let header = entry.unwrap().header().clone();
+            (header.entry_type(), header.size().unwrap())
+        })
+        .collect();
+    assert_eq!(entries, [(tar::EntryType::Regular, size)]);
+}

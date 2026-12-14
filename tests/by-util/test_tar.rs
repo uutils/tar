@@ -4,9 +4,10 @@
 // file that was distributed with this source code.
 
 use std::io::{Cursor, Read, Write};
-use std::path::{self, PathBuf};
+use std::path::{self, Path, PathBuf};
 
 use tar_rs_crate::{Archive as TarRsArchive, Builder as TarRsBuilder, Header as TarRsHeader};
+use uutests::util::AtPath;
 use uutests::{at_and_ucmd, new_ucmd};
 
 /// Size of a single tar block in bytes (per POSIX specification).
@@ -748,6 +749,20 @@ fn test_create_sparse_file_is_archived_as_regular_file_with_all_data() {
     assert_eq!(entries[0].size, size);
 }
 
+/// A name with a `..` component is refused. (GNU tar strips up to the last `..`.)
+#[test]
+fn test_create_parent_dir_name_is_error() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("dir");
+    at.write("file", "a");
+
+    ucmd.args(&["-cf", "archive.tar", "dir/../file"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("dir/../file: paths in archives must not have `..`")
+        .stderr_contains("Error is not recoverable: exiting now");
+}
+
 #[test]
 fn test_create_absolute_path() {
     let (at, mut ucmd) = at_and_ucmd!();
@@ -854,6 +869,185 @@ fn test_create_nested_directory_names_end_with_slash() {
         .current_dir(at.as_string())
         .succeeds()
         .stdout_is("dir/\ndir/sub/\ndir/sub/file\n");
+}
+
+// --format (-H). Expected values are GNU tar 1.35's.
+
+/// Creates a relative path of exactly `len` bytes.
+fn long_path(len: usize) -> String {
+    let unit = format!("{}/", "a".repeat(60));
+    let mut path = unit.repeat(len / unit.len() + 1)[..len].to_string();
+    if path.ends_with('/') {
+        path.pop();
+        path.push('z');
+    }
+    path
+}
+
+/// Creates a symlink to a relative `target` (`AtPath::symlink_file` makes it absolute).
+#[cfg(unix)]
+fn symlink_with_target(at: &AtPath, target: &str, link: &str) {
+    std::os::unix::fs::symlink(target, at.plus(link)).unwrap();
+}
+
+/// Creates `name` in `at`, with its parent directories.
+fn write_long_file(at: &AtPath, name: &str) {
+    if let Some(parent) = Path::new(name)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        at.mkdir_all(&parent.to_string_lossy());
+    }
+    at.write(name, "content");
+}
+
+#[test]
+fn test_create_format_invalid_name() {
+    // Names are case-sensitive, as in GNU tar.
+    for name in ["foo", "GNU", ""] {
+        new_ucmd!()
+            .args(&[
+                &format!("--format={name}"),
+                "-cf",
+                "archive.tar",
+                "file.txt",
+            ])
+            .fails()
+            .code_is(2)
+            .stderr_contains(format!("{name}: Invalid archive format"));
+    }
+    new_ucmd!()
+        .args(&["-H", "foo", "-cf", "archive.tar", "file.txt"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("foo: Invalid archive format");
+}
+
+#[test]
+fn test_create_format_invalid_name_in_list_mode() {
+    // The format is checked when the options are parsed, whatever the operation.
+    new_ucmd!()
+        .args(&["-t", "-H", "foo", "-f", "archive.tar"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("foo: Invalid archive format");
+}
+
+#[test]
+fn test_create_format_missing_value_is_usage_error() {
+    // GNU tar: "option requires an argument -- 'H'", exit status 64.
+    new_ucmd!()
+        .args(&["-cf", "archive.tar", "-H"])
+        .fails()
+        .code_is(64)
+        .stderr_does_not_contain("not recoverable");
+}
+
+#[test]
+fn test_create_format_long_names_round_trip() {
+    // Too long for the name field: each format still keeps the whole name.
+    for format in ["gnu", "oldgnu", "ustar", "posix"] {
+        let (at, mut ucmd) = at_and_ucmd!();
+        let name = long_path(150);
+        write_long_file(&at, &name);
+
+        ucmd.args(&[&format!("--format={format}"), "-cf", "archive.tar", &name])
+            .succeeds()
+            .no_output();
+
+        new_ucmd!()
+            .args(&["-tf", "archive.tar"])
+            .current_dir(at.as_string())
+            .succeeds()
+            .stdout_is(format!("{name}\n"));
+        at.mkdir("out");
+        new_ucmd!()
+            .args(&["-xf", "../archive.tar"])
+            .current_dir(at.plus_as_string("out"))
+            .succeeds();
+        assert_eq!(at.read(&format!("out/{name}")), "content", "{format}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_format_long_link_target_round_trips() {
+    for format in ["gnu", "oldgnu", "posix"] {
+        let (at, mut ucmd) = at_and_ucmd!();
+        let target = "t".repeat(150);
+        symlink_with_target(&at, &target, "link");
+
+        ucmd.args(&[&format!("--format={format}"), "-cf", "archive.tar", "link"])
+            .succeeds()
+            .no_output();
+
+        let entries = list_verbose(&at, "archive.tar");
+        assert_eq!(entries.len(), 1, "{format}: {entries:?}");
+        assert!(entries[0].mode.starts_with('l'), "{format}: {entries:?}");
+        assert_eq!(entries[0].name, format!("link -> {target}"), "{format}");
+    }
+}
+
+#[test]
+fn test_create_format_ustar_name_too_long_is_not_dumped() {
+    // A name ustar cannot split is skipped, with exit status 2.
+    let (at, mut ucmd) = at_and_ucmd!();
+    let name = long_path(256);
+    write_long_file(&at, &name);
+
+    ucmd.args(&["--format=ustar", "-cf", "archive.tar", &name])
+        .fails()
+        .code_is(2)
+        .stderr_contains(format!(
+            "{name}: file name is too long (max 256); not dumped"
+        ))
+        .stderr_contains("Exiting with failure status due to previous errors");
+    new_ucmd!()
+        .args(&["-tf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is("");
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_format_ustar_link_name_too_long_is_truncated() {
+    // GNU tar: the link is written with its first 100 bytes and reported.
+    let (at, mut ucmd) = at_and_ucmd!();
+    let target = "t".repeat(101);
+    symlink_with_target(&at, &target, "link");
+
+    ucmd.args(&["--format=ustar", "-cf", "archive.tar", "link"])
+        .fails()
+        .code_is(2)
+        .stderr_contains(format!("{target}: link name is too long; not dumped"))
+        .stderr_contains("Exiting with failure status due to previous errors");
+    let entries = list_verbose(&at, "archive.tar");
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0].mode.starts_with('l'), "{entries:?}");
+    assert_eq!(entries[0].name, format!("link -> {}", &target[..100]));
+}
+
+#[test]
+fn test_create_format_v7_name_limit() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    let fits = long_path(100);
+    let too_long = long_path(101);
+    write_long_file(&at, &fits);
+    write_long_file(&at, &too_long);
+
+    ucmd.args(&["--format=v7", "-cf", "archive.tar", &fits, &too_long])
+        .fails()
+        .code_is(2)
+        .stderr_contains(format!(
+            "{too_long}: file name is too long (max 99); not dumped"
+        ))
+        .stderr_contains("Exiting with failure status due to previous errors");
+    new_ucmd!()
+        .args(&["-tf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is(format!("{fits}\n"));
 }
 
 // Extract operation tests

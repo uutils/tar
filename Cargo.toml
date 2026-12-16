@@ -100,3 +100,10 @@ panic = "abort"
 inherits = "release"
 opt-level = "z"
 strip = true
+
+[lints.clippy]
+# Rules adopted from the Google Rust style guide:
+# https://google.github.io/styleguide/rustguide.html
+undocumented_unsafe_blocks = "warn" # every unsafe block needs a `// SAFETY:` comment
+string_add = "warn"                 # build strings with format!/write!, not `+`
+redundant_clone = "warn"            # borrow instead of cloning

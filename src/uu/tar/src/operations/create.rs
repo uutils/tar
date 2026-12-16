@@ -483,9 +483,9 @@ fn archive_name(path: &Path, is_dir: bool, allow_absolute: bool) -> Result<Vec<u
                     name.push(b'/');
                 }
             }
-            // Without `allow_absolute`, the prefix of an absolute name was
-            // removed with its root before this.
-            Prefix(prefix) if allow_absolute => {
+            // A drive-relative name such as `C:file` is not absolute, so it
+            // keeps no prefix even with `allow_absolute`.
+            Prefix(prefix) if allow_absolute && path.is_absolute() => {
                 let bytes = path_bytes(Path::new(prefix.as_os_str()))?;
                 name.extend(bytes.iter().map(|&b| if b == b'\\' { b'/' } else { b }));
             }

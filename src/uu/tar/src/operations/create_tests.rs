@@ -210,6 +210,29 @@ fn test_archive_name_keeps_windows_prefix_with_allow_absolute() {
     ));
 }
 
+/// The Unix names `archive_name` builds.
+#[test]
+#[cfg(unix)]
+fn test_archive_name_unix_forms() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = |path: &str, is_dir, allow_absolute| {
+        archive_name(Path::new(path), is_dir, allow_absolute).unwrap()
+    };
+    assert_eq!(name(".", false, false), b".");
+    assert_eq!(name(".", true, false), b"./");
+    assert_eq!(name("./a", false, false), b"a");
+    assert_eq!(name("./a/b", true, false), b"a/b/");
+    assert_eq!(name("a//b/", true, false), b"a/b/");
+    assert_eq!(name("/", true, true), b"/");
+    assert_eq!(name("/abs/x", false, true), b"/abs/x");
+    assert_eq!(name("/abs/x", false, false), b"abs/x");
+
+    let raw = Path::new(OsStr::from_bytes(b"dir/\xff\xfe"));
+    assert_eq!(archive_name(raw, false, false).unwrap(), b"dir/\xff\xfe");
+}
+
 // --format: header details that -tvf doesn't show. Expected values are GNU tar 1.35's.
 
 /// Each header and its data in an archive of `names`, special entries included.

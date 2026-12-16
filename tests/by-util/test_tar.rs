@@ -2206,6 +2206,8 @@ fn test_owner_name_looks_up_id() {
     assert_eq!(owners[0].1, file_gid);
 }
 
+// The name of uid 0 comes from the Unix user database, so only Unix has it.
+#[cfg(unix)]
 #[test]
 fn test_owner_id_looks_up_name() {
     let (at, mut ucmd) = at_and_ucmd!();
@@ -2216,6 +2218,20 @@ fn test_owner_id_looks_up_name() {
 
     let owners = entry_owners(at.read_bytes("archive.tar"));
     assert_eq!((owners[0].0, owners[0].2.as_str()), (0, "root"));
+}
+
+// Without the Unix user database an ID keeps its number and has no name.
+#[cfg(not(unix))]
+#[test]
+fn test_owner_id_has_no_name_without_unix_database() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("file.txt", "data");
+
+    ucmd.args(&["-cf", "archive.tar", "--owner=0", "file.txt"])
+        .succeeds();
+
+    let owners = entry_owners(at.read_bytes("archive.tar"));
+    assert_eq!((owners[0].0, owners[0].2.as_str()), (0, ""));
 }
 
 // Reads the file's own uid/gid, which only Unix has.

@@ -458,17 +458,16 @@ fn write_entry<W: Write>(
     Ok(problems)
 }
 
-/// The name of `path` in the archive, as GNU tar writes it: `.` components are
-/// dropped, and a directory has a trailing slash. Absolute names keep their
-/// leading slash, and on Windows their drive or share (`C:/dir`), only with
-/// `allow_absolute`.
+/// The name of `path` in the archive, without `.` components and with a
+/// trailing slash for a directory.
 fn archive_name(path: &Path, is_dir: bool, allow_absolute: bool) -> Result<Vec<u8>, TarError> {
-    let only_component = path.components().count() == 1;
-    let mut name = Vec::new();
+    // At most the path plus a trailing slash, so it never reallocates.
+    let mut name = Vec::with_capacity(path.as_os_str().len() + 1);
     for component in path.components() {
         match component {
             Component::CurDir => {
-                if only_component {
+                // `.` comes only first; keep it only if nothing follows.
+                if path.components().nth(1).is_none() {
                     name.push(b'.');
                 }
             }
@@ -476,7 +475,11 @@ fn archive_name(path: &Path, is_dir: bool, allow_absolute: bool) -> Result<Vec<u
                 if !name.is_empty() && !name.ends_with(b"/") {
                     name.push(b'/');
                 }
-                name.extend_from_slice(&path_bytes(Path::new(part))?);
+                let bytes =
+                    uucore::os_str_as_bytes(part).map_err(|_| TarError::NameNotUnicode {
+                        path: PathBuf::from(part),
+                    })?;
+                name.extend_from_slice(bytes);
             }
             RootDir => {
                 if allow_absolute {

@@ -56,6 +56,22 @@ pub enum TarError {
     #[error("Cannot add file '{path}': {source}")]
     CannotAddFile { path: PathBuf, source: io::Error },
 
+    /// A socket, which a tar archive cannot hold
+    #[error("{path}: socket can not be archived")]
+    CannotArchiveSocket { path: PathBuf },
+
+    /// A file that is not a regular file, directory, symlink, FIFO or device
+    #[error("{path} has unknown file type")]
+    UnknownFileType { path: PathBuf },
+
+    /// A `--mode` argument that cannot be applied to an entry's mode
+    #[error("{spec}: invalid mode")]
+    InvalidMode { spec: String },
+
+    /// `--mode` on a platform without Unix modes
+    #[error("--mode is not supported on this platform")]
+    ModeNotSupported,
+
     /// Cannot extract an archive entry
     #[error("Cannot extract '{path}': {source}")]
     CannotExtract { path: PathBuf, source: io::Error },

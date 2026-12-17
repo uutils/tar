@@ -9,6 +9,7 @@ pub mod operations;
 
 use crate::errors::TarError;
 use clap::{arg, crate_version, ArgAction, ArgMatches, Command};
+use operations::create::ModeChange;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -122,6 +123,25 @@ fn usage_error(code: i32, msg: impl Into<String>) -> Box<dyn uucore::error::UErr
     uucore::error::USimpleError::new(code, msg)
 }
 
+/// Checks `--mode` before any operation, printing GNU tar's two-line error.
+#[cfg(unix)]
+fn parse_mode_option(spec: &str) -> UResult<Option<ModeChange>> {
+    use std::io::Write;
+
+    if let Some(change) = ModeChange::parse(spec, uucore::mode::get_umask()) {
+        return Ok(Some(change));
+    }
+    writeln!(io::stderr(), "tar: Invalid mode given on option").map_err(TarError::Io)?;
+    writeln!(io::stderr(), "tar: Error is not recoverable: exiting now").map_err(TarError::Io)?;
+    uucore::error::set_exit_code(2);
+    Ok(None)
+}
+
+#[cfg(not(unix))]
+fn parse_mode_option(_spec: &str) -> UResult<Option<ModeChange>> {
+    Err(usage_error(2, "--mode is not supported on this platform"))
+}
+
 #[uucore::main]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     // Collect args - the test framework may add util_name as args[1], so skip it if present
@@ -173,6 +193,14 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         }
     };
 
+    let mode = match matches.get_one::<String>("mode") {
+        Some(spec) => match parse_mode_option(spec)? {
+            Some(change) => Some(change),
+            // The lines are printed and the status is set: nothing else is done.
+            None => return Ok(()),
+        },
+        None => None,
+    };
     let verbose = matches.get_flag("verbose");
     let allow_absolute = matches.get_flag("absolute-names");
     let recursive = !matches.get_flag("no-recursion");
@@ -217,7 +245,13 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             ));
         }
 
-        let compression = explicit_compression.unwrap_or(CompressionMode::None);
+        let options = operations::create::CreateOptions {
+            allow_absolute,
+            verbose,
+            recursive,
+            compression: explicit_compression.unwrap_or(CompressionMode::None),
+            mode,
+        };
         let output_is_stdout = archive_path == Path::new("-");
         return if output_is_stdout {
             if io::stdout().is_terminal() {
@@ -225,15 +259,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             } else {
                 let output = io::stdout().lock();
                 let status_output = io::stderr();
-                operations::create::create_archive(
-                    output,
-                    status_output,
-                    &files,
-                    allow_absolute,
-                    verbose,
-                    recursive,
-                    compression,
-                )
+                operations::create::create_archive(output, status_output, &files, &options)
             }
         } else {
             let output = File::create(archive_path).map_err(|e| TarError::CannotCreateArchive {
@@ -241,15 +267,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                 source: e,
             })?;
             let status_output = io::stdout().lock();
-            operations::create::create_archive(
-                output,
-                status_output,
-                &files,
-                allow_absolute,
-                verbose,
-                recursive,
-                compression,
-            )
+            operations::create::create_archive(output, status_output, &files, &options)
         };
     }
 
@@ -356,6 +374,8 @@ pub fn uu_app() -> Command {
             // Common options
             arg!(-v --verbose "Verbosely list files processed"),
             arg!(--"no-recursion" "Avoid descending automatically in directories"),
+            arg!(--mode <MODE> "Apply chmod-style changes or an octal MODE to each archived entry")
+                .allow_hyphen_values(true),
             // Member selection for -x/-t is not supported yet, so refuse it there.
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")
                 .conflicts_with_all(["extract", "list"])

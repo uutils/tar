@@ -289,6 +289,87 @@ fn test_create_files_from_errors() {
         .stderr_contains("Error is not recoverable: exiting now");
 }
 
+/// The member names of the archive `name`, as stored.
+#[cfg(unix)]
+fn member_names(at: &uutests::util::AtPath, name: &str) -> Vec<String> {
+    TarRsArchive::new(std::fs::File::open(at.plus(name)).unwrap())
+        .entries()
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            String::from_utf8(entry.path_bytes().into_owned()).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+// Control characters and backslashes are not valid in Windows file names.
+#[cfg(unix)]
+fn test_create_unquotes_names() {
+    // Like GNU tar, escape sequences in -T names and operands are replaced.
+    let (at, mut ucmd) = at_and_ucmd!();
+    for name in ["a\tb", "a\\b", "A", "q\\q", "d\x7f", "nl\n", "end\\"] {
+        at.touch(name);
+    }
+    at.write(
+        "list",
+        concat!(
+            "a\\tb\n",    // \t
+            "\\101\n",    // octal
+            "\\501\n",    // octal wraps at 256: 0o501 - 256 = 0o101
+            "A\\0junk\n", // the name ends at a NUL
+            "q\\q\n",     // unknown escape: kept
+            "d\\?\n",     // DEL
+            "nl\\n\n",    // newline
+            "end\\\n",    // trailing backslash: kept
+        ),
+    );
+
+    ucmd.args(&["-cf", "archive.tar", "a\\\\b", "-T", "list", "\\101"])
+        .succeeds()
+        .no_output();
+
+    assert_eq!(
+        member_names(&at, "archive.tar"),
+        [
+            "a\\b", "a\tb", "A", "A", "A", "q\\q", "d\x7f", "nl\n", "end\\", "A"
+        ]
+    );
+}
+
+#[test]
+// Backslashes are not valid in Windows file names.
+#[cfg(unix)]
+fn test_create_no_unquote() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    for name in ["a\\tb", "a\tb", "\\101", "A"] {
+        at.touch(name);
+    }
+    at.write("list", "a\\tb\n\\101\n");
+    // GNU tar refuses to read the same list twice.
+    at.write("list2", "a\\tb\n\\101\n");
+
+    ucmd.args(&["--no-unquote", "-cf", "archive.tar", "-T", "list", "a\\tb"])
+        .succeeds()
+        .no_output();
+    assert_eq!(
+        member_names(&at, "archive.tar"),
+        ["a\\tb", "\\101", "a\\tb"]
+    );
+
+    // Both are positional: they apply to the names and lists after them.
+    new_ucmd!()
+        .args(&["-cf", "mixed.tar", "a\\tb", "--no-unquote", "-T", "list"])
+        .args(&["\\101", "--unquote", "\\101", "-T", "list2"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_output();
+    assert_eq!(
+        member_names(&at, "mixed.tar"),
+        ["a\tb", "a\\tb", "\\101", "\\101", "A", "a\tb", "A"]
+    );
+}
+
 #[test]
 fn test_files_from_rejected_without_create() {
     // Selecting members with -T is not supported yet, so it is refused

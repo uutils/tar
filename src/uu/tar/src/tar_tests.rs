@@ -162,3 +162,34 @@ fn test_uumain_dispatches_zstd_create_list_extract() {
         "hello"
     );
 }
+
+// --- unquote ---
+
+#[test]
+fn test_unquote_escapes() {
+    for (quoted, unquoted) in [
+        (&b"plain name"[..], &b"plain name"[..]),
+        (
+            b"\\a\\b\\f\\n\\r\\t\\v\\?\\\\",
+            b"\x07\x08\x0c\n\r\t\x0b\x7f\\",
+        ),
+        // One to three octal digits, wrapping at 256.
+        (b"\\101\\60\\7x", b"A0\x07x"),
+        (b"\\1010", b"A0"),
+        (b"\\401\\777", b"\x01\xff"),
+        // A backslash before anything else is kept.
+        (b"\\q\\8\\x41\\e\\T", b"\\q\\8\\x41\\e\\T"),
+        (b"end\\", b"end\\"),
+        (b"\\\\101", b"\\101"),
+        // The name ends at a NUL.
+        (b"a\\0b", b"a"),
+        (b"\\400rest", b""),
+    ] {
+        assert_eq!(
+            unquote(quoted),
+            unquoted,
+            "{}",
+            String::from_utf8_lossy(quoted)
+        );
+    }
+}

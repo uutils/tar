@@ -18,6 +18,7 @@ use uucore::error::UResult;
 /// # Arguments
 ///
 /// * `verbose` - Whether to print verbose output during extraction
+/// * `touch` - Don't restore the archived modification times (`-m`)
 ///
 /// # Errors
 ///
@@ -28,10 +29,12 @@ use uucore::error::UResult;
 pub fn extract_archive(
     input: impl Read,
     verbose: bool,
+    touch: bool,
     compression: CompressionMode,
 ) -> UResult<()> {
     let reader = open_archive_reader(input, compression)?;
     let mut archive = Archive::new(reader);
+    archive.set_preserve_mtime(!touch);
     let mut out = BufWriter::new(io::stdout().lock());
 
     // Members that were refused are reported as they are met; like GNU tar, the

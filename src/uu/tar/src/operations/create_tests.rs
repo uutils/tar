@@ -132,3 +132,28 @@ fn test_owner_and_group_plus_sign_is_a_name_not_an_id() {
         }
     );
 }
+
+/// The name and ID each `--owner` value gives; `None` keeps the file's own.
+#[test]
+fn test_owner_values_give_name_and_id() {
+    let some = |name: &str, id| Identity {
+        name: Some(name.to_string()),
+        id,
+    };
+    for (values, expected) in [
+        (&["nosuchuser:7"][..], some("nosuchuser", Some(7))),
+        (&["root: +7"], some("root", Some(7))),
+        // A later ID-only value keeps the earlier name.
+        (&["nosuchuser:7", ":5"], some("nosuchuser", Some(5))),
+        (&["nosuchuser:7", "other:5"], some("other", Some(5))),
+        (&["nosuchuser_zz"], some("nosuchuser_zz", None)),
+        (&["-1"], some("-1", None)),
+        (&[""], some("", None)),
+    ] {
+        assert_eq!(
+            parse_owner(values.iter().copied()).unwrap(),
+            expected,
+            "{values:?}"
+        );
+    }
+}

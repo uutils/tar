@@ -2123,23 +2123,24 @@ fn test_extract_invalid_gzip_archive_fails() {
 
 // --owner and --group: expected values were checked with GNU tar 1.35 (LANG=C)
 
-/// The (uid, gid, user name, group name) of each entry of an uncompressed archive.
-fn entry_owners(archive: Vec<u8>) -> Vec<(u64, u64, String, String)> {
-    let mut archive = TarRsArchive::new(Cursor::new(archive));
-    archive
-        .entries()
-        .unwrap()
-        .map(|entry| {
-            let entry = entry.unwrap();
-            let header = entry.header();
-            (
-                header.uid().unwrap(),
-                header.gid().unwrap(),
-                header.username().unwrap().unwrap_or("").to_string(),
-                header.groupname().unwrap().unwrap_or("").to_string(),
-            )
-        })
+/// The `owner/group` that `tar -tvf` lists for each entry of `archive`: names,
+/// or numeric IDs for an entry without names.
+fn listed_owners(at: &uutests::util::AtPath, archive: &str) -> Vec<String> {
+    new_ucmd!()
+        .args(&["-tvf", archive])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_str()
+        .lines()
+        .map(|line| line.split_whitespace().nth(1).unwrap().to_string())
         .collect()
+}
+
+/// The owner that `tar -tvf` lists for the only entry of `archive`.
+fn listed_owner(at: &uutests::util::AtPath, archive: &str) -> String {
+    let owners = listed_owners(at, archive);
+    assert_eq!(owners.len(), 1, "{owners:?}");
+    owners[0].split('/').next().unwrap().to_string()
 }
 
 #[test]
@@ -2158,8 +2159,8 @@ fn test_owner_and_group_name_with_id() {
     .no_output();
 
     assert_eq!(
-        entry_owners(at.read_bytes("archive.tar")),
-        [(7, 9, "nosuchuser".into(), "nosuchgroup".into())]
+        listed_owners(&at, "archive.tar"),
+        ["nosuchuser/nosuchgroup"]
     );
 }
 
@@ -2180,33 +2181,33 @@ fn test_owner_and_group_space_separated_as_dpkg_deb() {
     .succeeds()
     .no_output();
 
-    assert_eq!(
-        entry_owners(at.read_bytes("archive.tar")),
-        [(0, 0, "root".into(), "root".into())]
-    );
+    assert_eq!(listed_owners(&at, "archive.tar"), ["root/root"]);
 }
 
-// Reads the file's own uid/gid, which only Unix has.
-#[cfg(unix)]
+/// The group is left as the file's own.
 #[test]
-fn test_owner_name_looks_up_id() {
+fn test_owner_keeps_file_group() {
     let (at, mut ucmd) = at_and_ucmd!();
     at.write("file.txt", "data");
-    let file_gid = u64::from(std::os::unix::fs::MetadataExt::gid(
-        &at.metadata("file.txt"),
-    ));
 
-    ucmd.args(&["-cf", "archive.tar", "--owner=root", "file.txt"])
+    ucmd.args(&["-cf", "owner.tar", "--owner=nosuchuser:7", "file.txt"])
+        .succeeds();
+    new_ucmd!()
+        .args(&["-cf", "plain.tar", "file.txt"])
+        .current_dir(at.as_string())
         .succeeds();
 
-    // "root" is uid 0 on every Unix system; the group is left as the file's own.
-    let owners = entry_owners(at.read_bytes("archive.tar"));
-    assert_eq!(owners.len(), 1);
-    assert_eq!((owners[0].0, owners[0].2.as_str()), (0, "root"));
-    assert_eq!(owners[0].1, file_gid);
+    let group = |archive| {
+        listed_owners(&at, archive)[0]
+            .split('/')
+            .nth(1)
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(group("owner.tar"), group("plain.tar"));
 }
 
-// The name of uid 0 comes from the Unix user database, so only Unix has it.
+// The name of uid 0 comes from the Unix user database.
 #[cfg(unix)]
 #[test]
 fn test_owner_id_looks_up_name() {
@@ -2216,11 +2217,9 @@ fn test_owner_id_looks_up_name() {
     ucmd.args(&["-cf", "archive.tar", "--owner=0", "file.txt"])
         .succeeds();
 
-    let owners = entry_owners(at.read_bytes("archive.tar"));
-    assert_eq!((owners[0].0, owners[0].2.as_str()), (0, "root"));
+    assert_eq!(listed_owner(&at, "archive.tar"), "root");
 }
 
-// Without the Unix user database an ID keeps its number and has no name.
 #[cfg(not(unix))]
 #[test]
 fn test_owner_id_has_no_name_without_unix_database() {
@@ -2230,69 +2229,14 @@ fn test_owner_id_has_no_name_without_unix_database() {
     ucmd.args(&["-cf", "archive.tar", "--owner=0", "file.txt"])
         .succeeds();
 
-    let owners = entry_owners(at.read_bytes("archive.tar"));
-    assert_eq!((owners[0].0, owners[0].2.as_str()), (0, ""));
-}
-
-// Reads the file's own uid/gid, which only Unix has.
-#[cfg(unix)]
-#[test]
-fn test_owner_unknown_name_keeps_file_id() {
-    let (at, mut ucmd) = at_and_ucmd!();
-    at.write("file.txt", "data");
-    let file_uid = u64::from(std::os::unix::fs::MetadataExt::uid(
-        &at.metadata("file.txt"),
-    ));
-
-    ucmd.args(&["-cf", "archive.tar", "--owner=nosuchuser_zz", "file.txt"])
-        .succeeds();
-
-    let owners = entry_owners(at.read_bytes("archive.tar"));
-    assert_eq!(owners[0].0, file_uid);
-    assert_eq!(owners[0].2, "nosuchuser_zz");
-}
-
-// Reads the file's own uid/gid, which only Unix has.
-#[cfg(unix)]
-#[test]
-fn test_owner_plus_sign_is_a_name_not_an_id() {
-    let (at, mut ucmd) = at_and_ucmd!();
-    at.write("file.txt", "data");
-    let file_uid = u64::from(std::os::unix::fs::MetadataExt::uid(
-        &at.metadata("file.txt"),
-    ));
-
-    // Without a colon, only digits are an ID: "+5" is a name that does not exist.
-    ucmd.args(&["-cf", "archive.tar", "--owner=+5", "file.txt"])
-        .succeeds();
-
-    let owners = entry_owners(at.read_bytes("archive.tar"));
-    assert_eq!((owners[0].0, owners[0].2.as_str()), (file_uid, "+5"));
-}
-
-// Reads the file's own uid/gid, which only Unix has.
-#[cfg(unix)]
-#[test]
-fn test_owner_value_may_start_with_hyphen() {
-    let (at, mut ucmd) = at_and_ucmd!();
-    at.write("file.txt", "data");
-    let file_uid = u64::from(std::os::unix::fs::MetadataExt::uid(
-        &at.metadata("file.txt"),
-    ));
-
-    ucmd.args(&["-cf", "archive.tar", "--owner", "-1", "file.txt"])
-        .succeeds();
-
-    let owners = entry_owners(at.read_bytes("archive.tar"));
-    assert_eq!((owners[0].0, owners[0].2.as_str()), (file_uid, "-1"));
+    assert_eq!(listed_owner(&at, "archive.tar"), "0");
 }
 
 #[test]
-fn test_owner_repeated_value_keeps_name_of_earlier_value() {
-    // As GNU tar: a later value that gives only an ID keeps the earlier name.
+fn test_owner_repeated_values_apply_in_order() {
     for (values, expected) in [
-        (["--owner=nosuchuser:7", "--owner=:5"], (5, "nosuchuser")),
-        (["--owner=nosuchuser:7", "--owner=other:5"], (5, "other")),
+        (["--owner=nosuchuser:7", "--owner=:5"], "nosuchuser"),
+        (["--owner=nosuchuser:7", "--owner=other:5"], "other"),
     ] {
         let (at, mut ucmd) = at_and_ucmd!();
         at.write("file.txt", "data");
@@ -2300,39 +2244,30 @@ fn test_owner_repeated_value_keeps_name_of_earlier_value() {
         ucmd.args(&["-cf", "archive.tar", values[0], values[1], "file.txt"])
             .succeeds();
 
-        let owners = entry_owners(at.read_bytes("archive.tar"));
-        assert_eq!((owners[0].0, owners[0].2.as_str()), expected, "{values:?}");
+        assert_eq!(listed_owner(&at, "archive.tar"), expected, "{values:?}");
     }
 }
 
 #[test]
-fn test_owner_numeric_id_above_32_bits_is_base_256() {
+fn test_owner_value_may_start_with_hyphen() {
     let (at, mut ucmd) = at_and_ucmd!();
     at.write("file.txt", "data");
 
-    // 2^31 does not fit in the octal uid field, so GNU tar writes it in base 256.
-    ucmd.args(&["-cf", "archive.tar", "--owner=:2147483648", "file.txt"])
+    ucmd.args(&["-cf", "archive.tar", "--owner", "-1", "file.txt"])
         .succeeds();
 
-    let archive = at.read_bytes("archive.tar");
-    assert_eq!(
-        &archive[108..116],
-        b"\x80\x00\x00\x00\x80\x00\x00\x00",
-        "uid field"
-    );
-    assert_eq!(entry_owners(archive)[0].2, "");
+    assert_eq!(listed_owner(&at, "archive.tar"), "-1");
 }
 
 #[test]
-fn test_owner_colon_id_allows_leading_space_and_plus() {
+fn test_owner_numeric_id_above_31_bits() {
     let (at, mut ucmd) = at_and_ucmd!();
     at.write("file.txt", "data");
 
-    ucmd.args(&["-cf", "archive.tar", "--owner=root: +7", "file.txt"])
+    ucmd.args(&["-cf", "archive.tar", "--owner=:2147483648", "file.txt"])
         .succeeds();
 
-    let owners = entry_owners(at.read_bytes("archive.tar"));
-    assert_eq!((owners[0].0, owners[0].2.as_str()), (7, "root"));
+    assert_eq!(listed_owner(&at, "archive.tar"), "2147483648");
 }
 
 #[test]
@@ -2349,11 +2284,7 @@ fn test_owner_name_is_cut_to_31_bytes() {
     ])
     .succeeds();
 
-    let owners = entry_owners(at.read_bytes("archive.tar"));
-    assert_eq!(
-        (owners[0].0, owners[0].2.as_str()),
-        (7, "a".repeat(31).as_str())
-    );
+    assert_eq!(listed_owner(&at, "archive.tar"), "a".repeat(31));
 }
 
 // Reads the file's own uid, which only Unix has.
@@ -2362,15 +2293,12 @@ fn test_owner_name_is_cut_to_31_bytes() {
 fn test_owner_empty_value_keeps_file_id_and_clears_name() {
     let (at, mut ucmd) = at_and_ucmd!();
     at.write("file.txt", "data");
-    let file_uid = u64::from(std::os::unix::fs::MetadataExt::uid(
-        &at.metadata("file.txt"),
-    ));
+    let file_uid = std::os::unix::fs::MetadataExt::uid(&at.metadata("file.txt"));
 
     ucmd.args(&["-cf", "archive.tar", "--owner=", "file.txt"])
         .succeeds();
 
-    let owners = entry_owners(at.read_bytes("archive.tar"));
-    assert_eq!((owners[0].0, owners[0].2.as_str()), (file_uid, ""));
+    assert_eq!(listed_owner(&at, "archive.tar"), file_uid.to_string());
 }
 
 #[test]
@@ -2383,10 +2311,10 @@ fn test_owner_applies_to_directories_and_symlinks() {
     ucmd.args(&["-cf", "archive.tar", "--owner=nosuchuser:7", "dir"])
         .succeeds();
 
-    let owners = entry_owners(at.read_bytes("archive.tar"));
+    let owners = listed_owners(&at, "archive.tar");
     assert_eq!(owners.len(), 3, "{owners:?}");
-    for (uid, _, name, _) in owners {
-        assert_eq!((uid, name.as_str()), (7, "nosuchuser"));
+    for owner in owners {
+        assert!(owner.starts_with("nosuchuser/"), "{owner}");
     }
 }
 

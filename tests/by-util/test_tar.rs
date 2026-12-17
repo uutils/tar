@@ -125,6 +125,126 @@ fn test_conflicting_operations_is_usage_error() {
         .stderr_does_not_contain("not recoverable");
 }
 
+#[test]
+fn test_warning_accepts_gnu_keywords() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a.txt", "a");
+
+    // As dpkg-deb extracts a package.
+    ucmd.args(&["-cf", "archive.tar", "a.txt"]).succeeds();
+    at.remove("a.txt");
+    new_ucmd!()
+        .args(&["-x", "-f", "-", "--warning=no-timestamp"])
+        .current_dir(at.as_string())
+        .pipe_in(at.read_bytes("archive.tar"))
+        .succeeds()
+        .no_output();
+    assert_eq!(at.read("a.txt"), "a");
+
+    for args in [
+        &["--warning=all"][..],
+        &["--warning=none"],
+        &["--warning=no-all"],
+        &["--warning=verbose", "--warning=no-verbose"],
+        &["--warning", "timestamp"],
+        &["--warning=no-timest"],
+        &["--warning=t"],
+        &["--warning=no-n"],
+        &["--warning=xattr-write", "--warning=missing-zero-blocks"],
+    ] {
+        new_ucmd!()
+            .args(args)
+            .args(&["-tf", "archive.tar"])
+            .current_dir(at.as_string())
+            .succeeds()
+            .stdout_only("a.txt\n");
+    }
+}
+
+#[test]
+fn test_warning_rejects_unknown_keywords() {
+    const VALID: &str = "Valid arguments are:
+  - 'all'
+  - 'alone-zero-block'
+  - 'bad-dumpdir'
+  - 'cachedir'
+  - 'contiguous-cast'
+  - 'file-changed'
+  - 'file-ignored'
+  - 'file-removed'
+  - 'file-shrank'
+  - 'file-unchanged'
+  - 'filename-with-nuls'
+  - 'ignore-archive'
+  - 'ignore-newer'
+  - 'new-directory'
+  - 'rename-directory'
+  - 'symlink-cast'
+  - 'timestamp'
+  - 'unknown-cast'
+  - 'unknown-keyword'
+  - 'xdev'
+  - 'decompress-program'
+  - 'existing-file'
+  - 'xattr-write'
+  - 'record-size'
+  - 'failed-read'
+  - 'missing-zero-blocks'
+  - 'verbose'
+";
+    let at = &at_and_ucmd!().0;
+    at.write("a.txt", "a");
+
+    for (value, error) in [
+        ("bogus", "invalid argument 'bogus'"),
+        ("no-bogus", "invalid argument 'bogus'"),
+        ("NO-TIMESTAMP", "invalid argument 'NO-TIMESTAMP'"),
+        ("no-none", "invalid argument 'none'"),
+        ("non", "invalid argument 'non'"),
+        (
+            "no-timestamp,no-unknown-keyword",
+            "invalid argument 'timestamp,no-unknown-keyword'",
+        ),
+        ("file", "ambiguous argument 'file'"),
+        ("no-a", "ambiguous argument 'a'"),
+        ("", "ambiguous argument ''"),
+    ] {
+        let result = new_ucmd!()
+            .arg(format!("--warning={value}"))
+            .args(&["-cf", "archive.tar", "a.txt"])
+            .current_dir(at.as_string())
+            .fails();
+        result.code_is(2).no_stdout();
+        // After the program name, which is `tarapp` in these tests.
+        assert_eq!(
+            result.stderr_str().split_once(": ").unwrap().1,
+            format!("{error} for '--warning'\n{VALID}")
+        );
+        assert!(!at.file_exists("archive.tar"));
+    }
+
+    // The value is the next argument, even if it looks like an option.
+    new_ucmd!()
+        .args(&["--warning", "-cf", "archive.tar", "a.txt"])
+        .current_dir(at.as_string())
+        .fails()
+        .code_is(2)
+        .stderr_contains(format!(": invalid argument '-cf' for '--warning'\n{VALID}"));
+}
+
+#[test]
+#[cfg(unix)]
+fn test_warning_none_keeps_leading_slash_notice() {
+    // GNU tar has no keyword for "Removing leading `/'".
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a.txt", "a");
+
+    ucmd.args(&["--warning=none", "-cf", "archive.tar"])
+        .arg(at.plus("a.txt"))
+        .succeeds()
+        .stderr_is("tar: Removing leading `/' from member names\n");
+}
+
 // Create operation tests
 #[test]
 fn test_create_dir_verbose() {

@@ -56,6 +56,34 @@ pub enum TarError {
     #[error("Cannot add file '{path}': {source}")]
     CannotAddFile { path: PathBuf, source: io::Error },
 
+    /// A socket, which a tar archive cannot hold
+    #[error("{path}: socket can not be archived")]
+    CannotArchiveSocket { path: PathBuf },
+
+    /// A file that is not a regular file, directory, symlink, FIFO or device
+    #[error("{path} has unknown file type")]
+    UnknownFileType { path: PathBuf },
+
+    /// A name the archive format cannot hold: the entry is not dumped
+    #[error("{}: file name is too long (max {max}); not dumped", path.display())]
+    FileNameTooLong { path: PathBuf, max: usize },
+
+    /// A link target the archive format cannot hold: it is written truncated
+    #[error("{}: link name is too long; not dumped", target.display())]
+    LinkNameTooLong { target: PathBuf },
+
+    /// A name to archive with a `..` component
+    #[error("{path}: paths in archives must not have `..`")]
+    NameHasParentDir { path: PathBuf },
+
+    /// A drive-relative Windows name, such as `C:file`
+    #[error("{path}: paths in archives must be relative")]
+    NameNotRelative { path: PathBuf },
+
+    /// A name to archive that has no UTF-8 form, on Windows
+    #[error("{path}: path is not valid Unicode")]
+    NameNotUnicode { path: PathBuf },
+
     /// Cannot extract an archive entry
     #[error("Cannot extract '{path}': {source}")]
     CannotExtract { path: PathBuf, source: io::Error },

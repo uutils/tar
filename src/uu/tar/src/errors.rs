@@ -56,6 +56,14 @@ pub enum TarError {
     #[error("Cannot add file '{path}': {source}")]
     CannotAddFile { path: PathBuf, source: io::Error },
 
+    /// A socket, which a tar archive cannot hold
+    #[error("{path}: socket can not be archived")]
+    CannotArchiveSocket { path: PathBuf },
+
+    /// A file that is not a regular file, directory, symlink, FIFO or device
+    #[error("{path} has unknown file type")]
+    UnknownFileType { path: PathBuf },
+
     /// Cannot extract an archive entry
     #[error("Cannot extract '{path}': {source}")]
     CannotExtract { path: PathBuf, source: io::Error },
@@ -76,9 +84,34 @@ pub enum TarError {
     #[error("{path}: Member name contains '..'")]
     MemberNameContainsDotDot { path: PathBuf },
 
+    /// A numeric ID in an `--owner` or `--group` value that is not a valid ID
+    #[error("{}: Invalid owner or group ID", quoted_for_message(.value))]
+    InvalidOwnerOrGroupId { value: String },
+
     /// Errors that were reported earlier and recovered from
     #[error("Exiting with failure status due to previous errors")]
     PreviousErrors,
+}
+
+/// `value` quoted as GNU tar quotes it in an error message.
+fn quoted_for_message(value: &str) -> String {
+    let mut quoted = String::new();
+    for &byte in value.as_bytes() {
+        match byte {
+            b'\\' => quoted.push_str("\\\\"),
+            b':' => quoted.push_str("\\:"),
+            0x07 => quoted.push_str("\\a"),
+            0x08 => quoted.push_str("\\b"),
+            0x0b => quoted.push_str("\\v"),
+            0x0c => quoted.push_str("\\f"),
+            b'\n' => quoted.push_str("\\n"),
+            b'\r' => quoted.push_str("\\r"),
+            b'\t' => quoted.push_str("\\t"),
+            0x20..=0x7e => quoted.push(char::from(byte)),
+            _ => quoted.push_str(&format!("\\{byte:03o}")),
+        }
+    }
+    quoted
 }
 
 impl TarError {

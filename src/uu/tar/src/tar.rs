@@ -8,6 +8,7 @@ pub mod errors;
 pub mod operations;
 
 use crate::errors::TarError;
+use crate::operations::create::{parse_group, parse_owner};
 use clap::{arg, crate_version, ArgAction, ArgMatches, Command};
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read};
@@ -173,6 +174,10 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         }
     };
 
+    // Like GNU tar, a bad --owner or --group is an error in every mode.
+    let owner = parse_owner(string_values(&matches, "owner"))?;
+    let group = parse_group(string_values(&matches, "group"))?;
+
     let verbose = matches.get_flag("verbose");
     let allow_absolute = matches.get_flag("absolute-names");
     let recursive = !matches.get_flag("no-recursion");
@@ -217,7 +222,14 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             ));
         }
 
-        let compression = explicit_compression.unwrap_or(CompressionMode::None);
+        let options = operations::create::CreateOptions {
+            allow_absolute,
+            verbose,
+            recursive,
+            compression: explicit_compression.unwrap_or(CompressionMode::None),
+            owner,
+            group,
+        };
         let output_is_stdout = archive_path == Path::new("-");
         return if output_is_stdout {
             if io::stdout().is_terminal() {
@@ -225,15 +237,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             } else {
                 let output = io::stdout().lock();
                 let status_output = io::stderr();
-                operations::create::create_archive(
-                    output,
-                    status_output,
-                    &files,
-                    allow_absolute,
-                    verbose,
-                    recursive,
-                    compression,
-                )
+                operations::create::create_archive(output, status_output, &files, &options)
             }
         } else {
             let output = File::create(archive_path).map_err(|e| TarError::CannotCreateArchive {
@@ -241,15 +245,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                 source: e,
             })?;
             let status_output = io::stdout().lock();
-            operations::create::create_archive(
-                output,
-                status_output,
-                &files,
-                allow_absolute,
-                verbose,
-                recursive,
-                compression,
-            )
+            operations::create::create_archive(output, status_output, &files, &options)
         };
     }
 
@@ -274,6 +270,15 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         2,
         "You must specify one of the '-c', '-x', or '-t' options",
     ))
+}
+
+/// The values given to the option `id`, in the order they appear.
+fn string_values<'a>(matches: &'a ArgMatches, id: &str) -> impl Iterator<Item = &'a str> {
+    matches
+        .get_many::<String>(id)
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
 }
 
 /// The files to archive: the operands, with the names read from each
@@ -356,6 +361,13 @@ pub fn uu_app() -> Command {
             // Common options
             arg!(-v --verbose "Verbosely list files processed"),
             arg!(--"no-recursion" "Avoid descending automatically in directories"),
+            // The value is taken even when it starts with '-', as in GNU tar.
+            arg!(--owner <NAME> "Force NAME[:UID] as owner of added files")
+                .allow_hyphen_values(true)
+                .action(ArgAction::Append),
+            arg!(--group <NAME> "Force NAME[:GID] as group of added files")
+                .allow_hyphen_values(true)
+                .action(ArgAction::Append),
             // Member selection for -x/-t is not supported yet, so refuse it there.
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")
                 .conflicts_with_all(["extract", "list"])

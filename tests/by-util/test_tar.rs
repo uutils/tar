@@ -551,6 +551,203 @@ fn test_create_does_not_follow_symlinks() {
     assert!(!result.stdout_str().contains("dir_link/"));
 }
 
+/// One entry of a `tar -tvf` listing.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct ListedEntry {
+    /// The type and permissions, such as `drwxr-x---`
+    mode: String,
+    /// `owner/group`: names, or numeric IDs for an entry without names
+    owner: String,
+    size: u64,
+    /// The mtime to the minute
+    mtime: String,
+    /// The member name, then ` -> target` for a symlink
+    name: String,
+}
+
+/// The entries that `tar -tvf` lists for `archive` in UTC, sorted by name.
+#[cfg(unix)]
+fn list_verbose(at: &uutests::util::AtPath, archive: &str) -> Vec<ListedEntry> {
+    let result = new_ucmd!()
+        // chrono reads TZ on Unix only
+        .env("TZ", "UTC0")
+        .args(&["-tvf", archive])
+        .current_dir(at.as_string())
+        .succeeds();
+    let mut entries: Vec<ListedEntry> = result
+        .stdout_str()
+        .lines()
+        .map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            ListedEntry {
+                mode: fields[0].to_string(),
+                owner: fields[1].to_string(),
+                size: fields[2].parse().unwrap(),
+                mtime: format!("{} {}", fields[3], fields[4]),
+                name: fields[5..].join(" "),
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+/// `secs` after the epoch as [`list_verbose`] shows it: to the minute, in UTC.
+#[cfg(unix)]
+fn listed_time(secs: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Utc
+        .timestamp_opt(secs, 0)
+        .unwrap()
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_entries_keep_their_metadata() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("dir");
+    at.write("dir/file", "hello");
+    at.set_mode("dir/file", 0o640);
+    std::fs::File::options()
+        .write(true)
+        .open(at.plus("dir/file"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    std::os::unix::fs::symlink("file", at.plus("dir/link")).unwrap();
+    at.set_mode("dir", 0o750);
+
+    ucmd.args(&["-cf", "archive.tar", "dir"])
+        .succeeds()
+        .no_output();
+
+    let owner = |path: &str| {
+        let metadata = at.symlink_metadata(path);
+        format!("{}/{}", metadata.uid(), metadata.gid())
+    };
+    let mtime = |path: &str| listed_time(at.symlink_metadata(path).mtime());
+    let entries = list_verbose(&at, "archive.tar");
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert_eq!(
+        entries[0],
+        ListedEntry {
+            mode: "drwxr-x---".to_string(),
+            owner: owner("dir"),
+            size: 0,
+            mtime: mtime("dir"),
+            name: "dir/".to_string(),
+        }
+    );
+    assert_eq!(
+        entries[1],
+        ListedEntry {
+            mode: "-rw-r-----".to_string(),
+            owner: owner("dir/file"),
+            size: 5,
+            mtime: listed_time(1_000_000_000),
+            name: "dir/file".to_string(),
+        }
+    );
+    // A symlink's own permissions differ between systems; its type does not.
+    let link = &entries[2];
+    assert!(link.mode.starts_with('l'), "{link:?}");
+    assert_eq!(
+        (&link.owner, link.size, &link.mtime, link.name.as_str()),
+        (
+            &owner("dir/link"),
+            0,
+            &mtime("dir/link"),
+            "dir/link -> file"
+        )
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_absolute_device_operand() {
+    let (at, mut ucmd) = at_and_ucmd!();
+
+    ucmd.args(&["-cf", "archive.tar", "/dev/null"])
+        .succeeds()
+        .stderr_is("tar: Removing leading `/' from member names\n");
+
+    new_ucmd!()
+        .args(&["-tf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is("dev/null\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_absolute_fifo_operand() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    let fifo = at.plus_as_string("fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    ucmd.args(&["-cf", "archive.tar", &fifo])
+        .succeeds()
+        .stderr_is("tar: Removing leading `/' from member names\n");
+
+    new_ucmd!()
+        .args(&["-tf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is(format!("{}\n", fifo.trim_start_matches('/')));
+}
+
+/// The error names the socket, not the directory holding it.
+#[test]
+#[cfg(unix)]
+fn test_create_socket_is_error() {
+    // The first command owns the test directory, so it is kept to the end.
+    let (at, _ucmd) = at_and_ucmd!();
+    at.mkdir("dir");
+    let _listener = std::os::unix::net::UnixListener::bind(at.plus("dir/sock")).unwrap();
+
+    for operand in ["dir/sock", "dir"] {
+        new_ucmd!()
+            .args(&["-cf", "archive.tar", operand])
+            .current_dir(at.as_string())
+            .fails()
+            .code_is(2)
+            .stderr_contains(": dir/sock: socket can not be archived\n")
+            .stderr_contains("Error is not recoverable: exiting now")
+            .stderr_does_not_contain("Cannot add");
+    }
+}
+
+/// Without --sparse, GNU tar archives a sparse file as a regular file.
+#[test]
+#[cfg(target_os = "linux")]
+fn test_create_sparse_file_is_archived_as_regular_file_with_all_data() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    let size: u64 = 1024 * 1024;
+    // Only a length: the file is one hole on file systems with sparse files.
+    std::fs::File::create(at.plus("sparse"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+
+    ucmd.args(&["-cf", "archive.tar", "sparse"]).succeeds();
+
+    let entries = list_verbose(&at, "archive.tar");
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0].mode.starts_with('-'), "{:?}", entries[0]);
+    assert_eq!(entries[0].size, size);
+}
+
 #[test]
 fn test_create_absolute_path() {
     let (at, mut ucmd) = at_and_ucmd!();
@@ -1922,4 +2119,254 @@ fn test_extract_invalid_gzip_archive_fails() {
     at.write("invalid.tar.gz", "definitely not gzip");
 
     ucmd.args(&["-xf", "invalid.tar.gz"]).fails().code_is(2);
+}
+
+// --owner and --group: expected values were checked with GNU tar 1.35 (LANG=C)
+
+/// The `owner/group` that `tar -tvf` lists for each entry of `archive`: names,
+/// or numeric IDs for an entry without names.
+fn listed_owners(at: &uutests::util::AtPath, archive: &str) -> Vec<String> {
+    new_ucmd!()
+        .args(&["-tvf", archive])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_str()
+        .lines()
+        .map(|line| line.split_whitespace().nth(1).unwrap().to_string())
+        .collect()
+}
+
+/// The owner that `tar -tvf` lists for the only entry of `archive`.
+fn listed_owner(at: &uutests::util::AtPath, archive: &str) -> String {
+    let owners = listed_owners(at, archive);
+    assert_eq!(owners.len(), 1, "{owners:?}");
+    owners[0].split('/').next().unwrap().to_string()
+}
+
+#[test]
+fn test_owner_and_group_name_with_id() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("file.txt", "data");
+
+    ucmd.args(&[
+        "-cf",
+        "archive.tar",
+        "--owner=nosuchuser:7",
+        "--group=nosuchgroup:9",
+        "file.txt",
+    ])
+    .succeeds()
+    .no_output();
+
+    assert_eq!(
+        listed_owners(&at, "archive.tar"),
+        ["nosuchuser/nosuchgroup"]
+    );
+}
+
+#[test]
+fn test_owner_and_group_space_separated_as_dpkg_deb() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("file.txt", "data");
+
+    ucmd.args(&[
+        "-cf",
+        "archive.tar",
+        "--owner",
+        "root:0",
+        "--group",
+        "root:0",
+        "file.txt",
+    ])
+    .succeeds()
+    .no_output();
+
+    assert_eq!(listed_owners(&at, "archive.tar"), ["root/root"]);
+}
+
+/// The group is left as the file's own.
+#[test]
+fn test_owner_keeps_file_group() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("file.txt", "data");
+
+    ucmd.args(&["-cf", "owner.tar", "--owner=nosuchuser:7", "file.txt"])
+        .succeeds();
+    new_ucmd!()
+        .args(&["-cf", "plain.tar", "file.txt"])
+        .current_dir(at.as_string())
+        .succeeds();
+
+    let group = |archive| {
+        listed_owners(&at, archive)[0]
+            .split('/')
+            .nth(1)
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(group("owner.tar"), group("plain.tar"));
+}
+
+// The name of uid 0 comes from the Unix user database.
+#[cfg(unix)]
+#[test]
+fn test_owner_id_looks_up_name() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("file.txt", "data");
+
+    ucmd.args(&["-cf", "archive.tar", "--owner=0", "file.txt"])
+        .succeeds();
+
+    assert_eq!(listed_owner(&at, "archive.tar"), "root");
+}
+
+#[cfg(not(unix))]
+#[test]
+fn test_owner_id_has_no_name_without_unix_database() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("file.txt", "data");
+
+    ucmd.args(&["-cf", "archive.tar", "--owner=0", "file.txt"])
+        .succeeds();
+
+    assert_eq!(listed_owner(&at, "archive.tar"), "0");
+}
+
+#[test]
+fn test_owner_repeated_values_apply_in_order() {
+    for (values, expected) in [
+        (["--owner=nosuchuser:7", "--owner=:5"], "nosuchuser"),
+        (["--owner=nosuchuser:7", "--owner=other:5"], "other"),
+    ] {
+        let (at, mut ucmd) = at_and_ucmd!();
+        at.write("file.txt", "data");
+
+        ucmd.args(&["-cf", "archive.tar", values[0], values[1], "file.txt"])
+            .succeeds();
+
+        assert_eq!(listed_owner(&at, "archive.tar"), expected, "{values:?}");
+    }
+}
+
+#[test]
+fn test_owner_value_may_start_with_hyphen() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("file.txt", "data");
+
+    ucmd.args(&["-cf", "archive.tar", "--owner", "-1", "file.txt"])
+        .succeeds();
+
+    assert_eq!(listed_owner(&at, "archive.tar"), "-1");
+}
+
+#[test]
+fn test_owner_numeric_id_above_31_bits() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("file.txt", "data");
+
+    ucmd.args(&["-cf", "archive.tar", "--owner=:2147483648", "file.txt"])
+        .succeeds();
+
+    assert_eq!(listed_owner(&at, "archive.tar"), "2147483648");
+}
+
+#[test]
+fn test_owner_name_is_cut_to_31_bytes() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("file.txt", "data");
+    let long_name = "a".repeat(40);
+
+    ucmd.args(&[
+        "-cf",
+        "archive.tar",
+        &format!("--owner={long_name}:7"),
+        "file.txt",
+    ])
+    .succeeds();
+
+    assert_eq!(listed_owner(&at, "archive.tar"), "a".repeat(31));
+}
+
+// Reads the file's own uid, which only Unix has.
+#[cfg(unix)]
+#[test]
+fn test_owner_empty_value_keeps_file_id_and_clears_name() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("file.txt", "data");
+    let file_uid = std::os::unix::fs::MetadataExt::uid(&at.metadata("file.txt"));
+
+    ucmd.args(&["-cf", "archive.tar", "--owner=", "file.txt"])
+        .succeeds();
+
+    assert_eq!(listed_owner(&at, "archive.tar"), file_uid.to_string());
+}
+
+#[test]
+fn test_owner_applies_to_directories_and_symlinks() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("dir");
+    at.write("dir/inner", "data");
+    at.symlink_file("inner", "dir/link");
+
+    ucmd.args(&["-cf", "archive.tar", "--owner=nosuchuser:7", "dir"])
+        .succeeds();
+
+    let owners = listed_owners(&at, "archive.tar");
+    assert_eq!(owners.len(), 3, "{owners:?}");
+    for owner in owners {
+        assert!(owner.starts_with("nosuchuser/"), "{owner}");
+    }
+}
+
+#[test]
+fn test_owner_and_group_invalid_id_is_fatal_and_writes_no_archive() {
+    for (option, message) in [
+        ("--owner=root:abc", "abc: Invalid owner or group ID"),
+        (
+            "--owner=root:4294967296",
+            "4294967296: Invalid owner or group ID",
+        ),
+        ("--owner=root:", ": Invalid owner or group ID"),
+        ("--owner=:", ": Invalid owner or group ID"),
+        ("--owner=a:b:7", r"b\:7: Invalid owner or group ID"),
+        ("--owner=root:a\\b", r"a\\b: Invalid owner or group ID"),
+        ("--owner=root:+", "+: Invalid owner or group ID"),
+        ("--group=:abc", "abc: Invalid owner or group ID"),
+        ("--group=root:-1", "-1: Invalid owner or group ID"),
+    ] {
+        let (at, mut ucmd) = at_and_ucmd!();
+        at.write("file.txt", "data");
+
+        ucmd.args(&["-cf", "archive.tar", option, "file.txt"])
+            .fails()
+            .code_is(2)
+            .stderr_contains(message);
+        assert!(
+            !at.file_exists("archive.tar"),
+            "{option} created an archive"
+        );
+    }
+}
+
+#[test]
+fn test_owner_invalid_id_is_checked_in_every_mode() {
+    new_ucmd!()
+        .args(&["-t", "--owner=root:abc", "-f", "missing.tar"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("abc: Invalid owner or group ID")
+        .stderr_does_not_contain("Cannot open");
+}
+
+#[test]
+fn test_owner_without_value_is_usage_error() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("file.txt", "data");
+
+    ucmd.args(&["-cf", "archive.tar", "--owner"])
+        .fails()
+        .code_is(64)
+        .stderr_contains("a value is required for '--owner")
+        .stderr_does_not_contain("unexpected argument");
+    assert!(!at.file_exists("archive.tar"));
 }

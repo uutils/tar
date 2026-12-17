@@ -551,6 +551,203 @@ fn test_create_does_not_follow_symlinks() {
     assert!(!result.stdout_str().contains("dir_link/"));
 }
 
+/// One entry of a `tar -tvf` listing.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct ListedEntry {
+    /// The type and permissions, such as `drwxr-x---`
+    mode: String,
+    /// `owner/group`: names, or numeric IDs for an entry without names
+    owner: String,
+    size: u64,
+    /// The mtime to the minute
+    mtime: String,
+    /// The member name, then ` -> target` for a symlink
+    name: String,
+}
+
+/// The entries that `tar -tvf` lists for `archive` in UTC, sorted by name.
+#[cfg(unix)]
+fn list_verbose(at: &uutests::util::AtPath, archive: &str) -> Vec<ListedEntry> {
+    let result = new_ucmd!()
+        // chrono reads TZ on Unix only
+        .env("TZ", "UTC0")
+        .args(&["-tvf", archive])
+        .current_dir(at.as_string())
+        .succeeds();
+    let mut entries: Vec<ListedEntry> = result
+        .stdout_str()
+        .lines()
+        .map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            ListedEntry {
+                mode: fields[0].to_string(),
+                owner: fields[1].to_string(),
+                size: fields[2].parse().unwrap(),
+                mtime: format!("{} {}", fields[3], fields[4]),
+                name: fields[5..].join(" "),
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+/// `secs` after the epoch as [`list_verbose`] shows it: to the minute, in UTC.
+#[cfg(unix)]
+fn listed_time(secs: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Utc
+        .timestamp_opt(secs, 0)
+        .unwrap()
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_entries_keep_their_metadata() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("dir");
+    at.write("dir/file", "hello");
+    at.set_mode("dir/file", 0o640);
+    std::fs::File::options()
+        .write(true)
+        .open(at.plus("dir/file"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    std::os::unix::fs::symlink("file", at.plus("dir/link")).unwrap();
+    at.set_mode("dir", 0o750);
+
+    ucmd.args(&["-cf", "archive.tar", "dir"])
+        .succeeds()
+        .no_output();
+
+    let owner = |path: &str| {
+        let metadata = at.symlink_metadata(path);
+        format!("{}/{}", metadata.uid(), metadata.gid())
+    };
+    let mtime = |path: &str| listed_time(at.symlink_metadata(path).mtime());
+    let entries = list_verbose(&at, "archive.tar");
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert_eq!(
+        entries[0],
+        ListedEntry {
+            mode: "drwxr-x---".to_string(),
+            owner: owner("dir"),
+            size: 0,
+            mtime: mtime("dir"),
+            name: "dir/".to_string(),
+        }
+    );
+    assert_eq!(
+        entries[1],
+        ListedEntry {
+            mode: "-rw-r-----".to_string(),
+            owner: owner("dir/file"),
+            size: 5,
+            mtime: listed_time(1_000_000_000),
+            name: "dir/file".to_string(),
+        }
+    );
+    // A symlink's own permissions differ between systems; its type does not.
+    let link = &entries[2];
+    assert!(link.mode.starts_with('l'), "{link:?}");
+    assert_eq!(
+        (&link.owner, link.size, &link.mtime, link.name.as_str()),
+        (
+            &owner("dir/link"),
+            0,
+            &mtime("dir/link"),
+            "dir/link -> file"
+        )
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_absolute_device_operand() {
+    let (at, mut ucmd) = at_and_ucmd!();
+
+    ucmd.args(&["-cf", "archive.tar", "/dev/null"])
+        .succeeds()
+        .stderr_is("tar: Removing leading `/' from member names\n");
+
+    new_ucmd!()
+        .args(&["-tf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is("dev/null\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_absolute_fifo_operand() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    let fifo = at.plus_as_string("fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    ucmd.args(&["-cf", "archive.tar", &fifo])
+        .succeeds()
+        .stderr_is("tar: Removing leading `/' from member names\n");
+
+    new_ucmd!()
+        .args(&["-tf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is(format!("{}\n", fifo.trim_start_matches('/')));
+}
+
+/// The error names the socket, not the directory holding it.
+#[test]
+#[cfg(unix)]
+fn test_create_socket_is_error() {
+    // The first command owns the test directory, so it is kept to the end.
+    let (at, _ucmd) = at_and_ucmd!();
+    at.mkdir("dir");
+    let _listener = std::os::unix::net::UnixListener::bind(at.plus("dir/sock")).unwrap();
+
+    for operand in ["dir/sock", "dir"] {
+        new_ucmd!()
+            .args(&["-cf", "archive.tar", operand])
+            .current_dir(at.as_string())
+            .fails()
+            .code_is(2)
+            .stderr_contains(": dir/sock: socket can not be archived\n")
+            .stderr_contains("Error is not recoverable: exiting now")
+            .stderr_does_not_contain("Cannot add");
+    }
+}
+
+/// Without --sparse, GNU tar archives a sparse file as a regular file.
+#[test]
+#[cfg(target_os = "linux")]
+fn test_create_sparse_file_is_archived_as_regular_file_with_all_data() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    let size: u64 = 1024 * 1024;
+    // Only a length: the file is one hole on file systems with sparse files.
+    std::fs::File::create(at.plus("sparse"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+
+    ucmd.args(&["-cf", "archive.tar", "sparse"]).succeeds();
+
+    let entries = list_verbose(&at, "archive.tar");
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0].mode.starts_with('-'), "{:?}", entries[0]);
+    assert_eq!(entries[0].size, size);
+}
+
 #[test]
 fn test_create_absolute_path() {
     let (at, mut ucmd) = at_and_ucmd!();
@@ -608,6 +805,36 @@ fn test_create_absolute_path() {
         .succeeds()
         .stdout_contains(expected_prefix)
         .stdout_contains(expected_trimmed_path);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_keeps_permission_and_set_id_bits() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("dir");
+    at.write("dir/file", "a");
+    at.mkdir("dir/sub");
+    at.set_mode("dir/file", 0o640);
+    at.set_mode("dir/sub", 0o4750);
+    at.set_mode("dir", 0o750);
+
+    ucmd.args(&["-cf", "archive.tar", "dir"])
+        .succeeds()
+        .no_output();
+
+    let modes: Vec<_> = list_verbose(&at, "archive.tar")
+        .into_iter()
+        .map(|entry| (entry.name, entry.mode))
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            ("dir/", "drwxr-x---"),
+            ("dir/file", "-rw-r-----"),
+            ("dir/sub", "drwsr-x---"),
+        ]
+        .map(|(name, mode)| (name.to_string(), mode.to_string()))
+    );
 }
 
 // Extract operation tests

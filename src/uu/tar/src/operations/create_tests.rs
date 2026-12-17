@@ -31,10 +31,7 @@ fn test_create_archive_flush_failed() {
         output,
         status_output,
         &[file_path.as_path()],
-        false,
-        false,
-        true,
-        CompressionMode::None,
+        &CreateOptions::default(),
     );
     assert!(res.is_err());
 }
@@ -52,10 +49,10 @@ fn test_create_archive_gzip_flush_failed() {
         output,
         status_output,
         &[file_path.as_path()],
-        false,
-        false,
-        true,
-        CompressionMode::Gzip,
+        &CreateOptions {
+            compression: CompressionMode::Gzip,
+            ..CreateOptions::default()
+        },
     );
     assert!(res.is_err());
 }
@@ -70,10 +67,10 @@ fn test_create_archive_with_zstd() {
         fs::File::create("archive.tar.zst").unwrap(),
         io::sink(),
         &[Path::new("file.txt")],
-        false,
-        false,
-        true,
-        CompressionMode::Zstd,
+        &CreateOptions {
+            compression: CompressionMode::Zstd,
+            ..CreateOptions::default()
+        },
     )
     .unwrap();
 
@@ -83,4 +80,77 @@ fn test_create_archive_with_zstd() {
     let mut entries = archive.entries().unwrap();
     let entry = entries.next().unwrap().unwrap();
     assert_eq!(entry.path().unwrap().to_str(), Some("file.txt"));
+}
+
+/// `tar -tvf` lists a GNU sparse entry like a regular one, so the type is read here.
+#[test]
+fn test_create_archive_sparse_file_is_regular_entry() {
+    let tempdir = tempdir().unwrap();
+    let _guard = crate::operations::TestDirGuard::enter(tempdir.path());
+    let size = 1024 * 1024;
+    fs::File::create("sparse").unwrap().set_len(size).unwrap();
+
+    let mut archive_bytes = Vec::new();
+    create_archive(
+        &mut archive_bytes,
+        io::sink(),
+        &[Path::new("sparse")],
+        &CreateOptions::default(),
+    )
+    .unwrap();
+
+    let mut archive = Archive::new(archive_bytes.as_slice());
+    let entries: Vec<_> = archive
+        .entries()
+        .unwrap()
+        .map(|entry| {
+            let header = entry.unwrap().header().clone();
+            (header.entry_type(), header.size().unwrap())
+        })
+        .collect();
+    assert_eq!(entries, [(tar::EntryType::Regular, size)]);
+}
+
+/// The mode field holds the permission and set-id bits, without the file type.
+#[test]
+#[cfg(unix)]
+fn test_create_archive_header_mode_is_permission_bits_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tempdir = tempdir().unwrap();
+    let _guard = crate::operations::TestDirGuard::enter(tempdir.path());
+    fs::create_dir_all("dir/sub").unwrap();
+    fs::write("dir/file", "a").unwrap();
+    fs::set_permissions("dir/file", fs::Permissions::from_mode(0o640)).unwrap();
+    fs::set_permissions("dir/sub", fs::Permissions::from_mode(0o4750)).unwrap();
+    fs::set_permissions("dir", fs::Permissions::from_mode(0o750)).unwrap();
+
+    let mut archive_bytes = Vec::new();
+    create_archive(
+        &mut archive_bytes,
+        io::sink(),
+        &[Path::new("dir")],
+        &CreateOptions::default(),
+    )
+    .unwrap();
+
+    let mut archive = Archive::new(archive_bytes.as_slice());
+    let mut modes: Vec<_> = archive
+        .entries()
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.path().unwrap().to_string_lossy().into_owned();
+            (name, entry.header().mode().unwrap())
+        })
+        .collect();
+    modes.sort();
+    assert_eq!(
+        modes,
+        [
+            ("dir/".to_string(), 0o750),
+            ("dir/file".to_string(), 0o640),
+            ("dir/sub".to_string(), 0o4750),
+        ]
+    );
 }

@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tar::CompressionMode;
 use tar::operations;
+use tar::operations::create::CreateOptions;
 use tempfile::TempDir;
 
 fn main() {
@@ -46,10 +47,10 @@ fn build_archive(archive_path: &Path, source_dir: &Path) {
         output,
         status_output,
         &refs,
-        true,
-        false,
-        true,
-        CompressionMode::None,
+        &CreateOptions {
+            allow_absolute: true,
+            ..CreateOptions::default()
+        },
     )
     .unwrap();
 }
@@ -75,10 +76,10 @@ fn create_archive_10_files(bencher: divan::Bencher) {
             output,
             status_output,
             &refs,
-            true,
-            false,
-            true,
-            CompressionMode::None,
+            &CreateOptions {
+                allow_absolute: true,
+                ..CreateOptions::default()
+            },
         )
         .unwrap();
     });
@@ -101,10 +102,10 @@ fn create_archive_100_files(bencher: divan::Bencher) {
             output,
             status_output,
             &refs,
-            true,
-            false,
-            true,
-            CompressionMode::None,
+            &CreateOptions {
+                allow_absolute: true,
+                ..CreateOptions::default()
+            },
         )
         .unwrap();
     });
@@ -127,10 +128,10 @@ fn create_archive_directory(bencher: divan::Bencher) {
             output,
             status_output,
             &[sub.as_path()],
-            true,
-            false,
-            true,
-            CompressionMode::None,
+            &CreateOptions {
+                allow_absolute: true,
+                ..CreateOptions::default()
+            },
         )
         .unwrap();
     });

@@ -7,7 +7,6 @@ use std::io::{Cursor, Read, Write};
 use std::path::{self, PathBuf};
 
 use tar_rs_crate::{Archive as TarRsArchive, Builder as TarRsBuilder, Header as TarRsHeader};
-use uutests::util::AtPath;
 use uutests::{at_and_ucmd, new_ucmd};
 
 /// Size of a single tar block in bytes (per POSIX specification).
@@ -1488,7 +1487,7 @@ fn test_list_verbose_owner_and_size_columns() {
 }
 
 #[cfg(unix)]
-fn write_owner_archive(at: &AtPath, corrupt_uid: bool) {
+fn write_owner_archive(at: &uutests::util::AtPath, corrupt_uid: bool) {
     let mut tar_bytes = Vec::new();
     {
         let mut builder = TarRsBuilder::new(&mut tar_bytes);

@@ -28,6 +28,10 @@ pub enum TarError {
     #[error("Cannot read entry path: {0}")]
     CannotReadEntryPath(io::Error),
 
+    /// Cannot read the compressed data that follows the last archive entry
+    #[error("Cannot read archive to its end: {0}")]
+    CannotFinishReading(io::Error),
+
     /// Invalid archive format or unsupported compression stream
     #[error("{0}")]
     InvalidArchive(String),

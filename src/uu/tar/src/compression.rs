@@ -14,7 +14,7 @@ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 pub(crate) fn open_archive_reader<'a, R>(
     input: R,
     mode: CompressionMode,
-) -> Result<Box<dyn Read + 'a>, TarError>
+) -> Result<ArchiveReader<'a>, TarError>
 where
     R: Read + 'a,
 {
@@ -30,7 +30,32 @@ where
         CompressionMode::Zstd => Box::new(zstd::stream::read::Decoder::new(input)?),
     };
 
-    Ok(reader)
+    Ok(ArchiveReader {
+        inner: reader,
+        compressed: mode != CompressionMode::None,
+    })
+}
+
+pub(crate) struct ArchiveReader<'a> {
+    inner: Box<dyn Read + 'a>,
+    compressed: bool,
+}
+
+impl ArchiveReader<'_> {
+    /// Reads compressed input to its end, as its checksum comes after the last
+    /// block of the archive. Like GNU tar, uncompressed input is left alone.
+    pub(crate) fn finish(mut self) -> Result<(), TarError> {
+        if self.compressed {
+            io::copy(&mut self.inner, &mut io::sink()).map_err(TarError::CannotFinishReading)?;
+        }
+        Ok(())
+    }
+}
+
+impl Read for ArchiveReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
 }
 
 /// Decompresses all the members of a gzip file. Like gzip, it ignores zero bytes

@@ -1801,6 +1801,49 @@ fn test_extract_gzip_archive_with_explicit_flag() {
 }
 
 #[test]
+fn test_gzip_archive_with_several_members() {
+    let (at, mut ucmd) = at_and_ucmd!();
+
+    let mut builder = TarRsBuilder::new(Vec::new());
+    for name in ["file1.txt", "file2.txt"] {
+        let mut header = TarRsHeader::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(name.len() as u64);
+        builder
+            .append_data(&mut header, name, name.as_bytes())
+            .unwrap();
+    }
+    let tar_bytes = builder.into_inner().unwrap();
+
+    // The first member ends with the first file, the second one inside the
+    // header of the second file.
+    let mut gz_bytes = Vec::new();
+    for part in [
+        &tar_bytes[..2 * TAR_BLOCK_SIZE],
+        &tar_bytes[2 * TAR_BLOCK_SIZE..2 * TAR_BLOCK_SIZE + 100],
+        &tar_bytes[2 * TAR_BLOCK_SIZE + 100..],
+    ] {
+        let mut encoder =
+            flate2::write::GzEncoder::new(&mut gz_bytes, flate2::Compression::default());
+        encoder.write_all(part).unwrap();
+        encoder.finish().unwrap();
+    }
+    // Zero bytes after the last member are padding
+    gz_bytes.resize(gz_bytes.len() + TAR_BLOCK_SIZE, 0);
+    at.write_bytes("archive.tar.gz", &gz_bytes);
+
+    new_ucmd!()
+        .args(&["-tf", "archive.tar.gz"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_only("file1.txt\nfile2.txt\n");
+
+    ucmd.args(&["-xf", "archive.tar.gz"]).succeeds().no_output();
+    assert_eq!(at.read("file1.txt"), "file1.txt");
+    assert_eq!(at.read("file2.txt"), "file2.txt");
+}
+
+#[test]
 fn test_create_gzip_archive() {
     let (at, mut ucmd) = at_and_ucmd!();
 

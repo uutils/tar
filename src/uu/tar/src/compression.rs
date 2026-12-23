@@ -5,9 +5,9 @@
 
 use crate::errors::TarError;
 use crate::CompressionMode;
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
-use std::io::{BufReader, Cursor, Read, Write};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
@@ -26,11 +26,68 @@ where
 
     let reader: Box<dyn Read + 'a> = match mode {
         CompressionMode::Auto | CompressionMode::None => Box::new(BufReader::new(input)),
-        CompressionMode::Gzip => Box::new(GzDecoder::new(input)),
+        CompressionMode::Gzip => Box::new(GzipReader::new(BufReader::new(input))),
         CompressionMode::Zstd => Box::new(zstd::stream::read::Decoder::new(input)?),
     };
 
     Ok(reader)
+}
+
+/// Decompresses all the members of a gzip file. Like gzip, it ignores zero bytes
+/// after the last member, where flate2's `MultiGzDecoder` fails, and rejects
+/// anything else that follows.
+struct GzipReader<'a> {
+    decoder: GzDecoder<Box<dyn BufRead + 'a>>,
+}
+
+impl<'a> GzipReader<'a> {
+    fn new(input: impl BufRead + 'a) -> Self {
+        Self {
+            decoder: GzDecoder::new(Box::new(input)),
+        }
+    }
+}
+
+impl Read for GzipReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.decoder.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+
+            // The end of a member
+            let input = self.decoder.get_mut();
+            match input.fill_buf()?.first() {
+                None => return Ok(0),
+                Some(0) => {
+                    skip_zero_padding(input)?;
+                    return Ok(0);
+                }
+                Some(_) => {
+                    let input = std::mem::replace(input, Box::new(io::empty()));
+                    self.decoder.reset(input);
+                }
+            }
+        }
+    }
+}
+
+fn skip_zero_padding(input: &mut impl BufRead) -> io::Result<()> {
+    loop {
+        let bytes = input.fill_buf()?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if bytes.iter().any(|&b| b != 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing garbage after gzip data",
+            ));
+        }
+        let len = bytes.len();
+        input.consume(len);
+    }
 }
 
 pub(crate) struct ArchiveWriter<W: Write> {
@@ -123,7 +180,6 @@ fn detect_compression(input: &mut Box<dyn Read + '_>) -> Result<CompressionMode,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io;
 
     struct OneByteReader<R> {
         inner: R,
@@ -202,6 +258,35 @@ mod tests {
         let mut contents = Vec::new();
         reader.read_to_end(&mut contents).unwrap();
         assert!(contents.is_empty());
+    }
+
+    #[test]
+    fn gzip_reader_decodes_all_members() {
+        let members = [&b"one"[..], b"", b"two"].map(gzip_bytes).concat();
+        for padding in [0, 1, 100_000] {
+            let mut input = members.clone();
+            input.resize(members.len() + padding, 0);
+
+            let mut decoded = Vec::new();
+            GzipReader::new(BufReader::new(Cursor::new(input)))
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, b"onetwo");
+        }
+    }
+
+    #[test]
+    fn gzip_reader_rejects_trailing_garbage() {
+        for garbage in [&b"g"[..], b"garbage, not a gzip header", b"\0\0garbage"] {
+            let mut input = gzip_bytes(b"payload");
+            input.extend_from_slice(garbage);
+
+            let mut decoded = Vec::new();
+            GzipReader::new(Cursor::new(input))
+                .read_to_end(&mut decoded)
+                .unwrap_err();
+            assert_eq!(decoded, b"payload");
+        }
     }
 
     #[test]

@@ -961,6 +961,115 @@ fn test_extract_nested_read_only_directories() {
 }
 
 #[test]
+#[cfg(unix)]
+fn test_extract_directory_replaces_symlink() {
+    let mut gnu_directory = TarRsHeader::new_gnu();
+    gnu_directory.set_entry_type(tar_rs_crate::EntryType::Directory);
+    // Old headers have no type for directories, only the slash in the name
+    let old_directory = TarRsHeader::new_old();
+    // `tar --listed-incremental` has its own type
+    let mut incremental_directory = TarRsHeader::new_gnu();
+    incremental_directory.set_entry_type(tar_rs_crate::EntryType::new(b'D'));
+
+    // The symlink leads to a directory in the target directory, or out of it
+    for (link, target, mut header) in [
+        ("usr/lib", "out/usr/lib", gnu_directory.clone()),
+        ("../outside", "outside", gnu_directory),
+        ("usr/lib", "out/usr/lib", old_directory),
+        ("usr/lib", "out/usr/lib", incremental_directory),
+    ] {
+        let mut builder = TarRsBuilder::new(Vec::new());
+        header.set_mode(0o755);
+        header.set_size(0);
+        builder
+            .append_data(&mut header, "lib/", std::io::empty())
+            .unwrap();
+        let mut header = TarRsHeader::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(3);
+        builder
+            .append_data(&mut header, "lib/f", Cursor::new("new"))
+            .unwrap();
+        let tar_bytes = builder.into_inner().unwrap();
+
+        let (at, mut ucmd) = at_and_ucmd!();
+        at.mkdir_all("out");
+        at.mkdir_all(target);
+        at.write(&format!("{target}/f"), "old");
+        at.relative_symlink_dir(link, "out/lib");
+        at.write_bytes("lib.tar", &tar_bytes);
+
+        ucmd.args(&["-xf", "../lib.tar"])
+            .current_dir(at.plus("out"))
+            .succeeds()
+            .no_output();
+
+        assert!(!at.is_symlink("out/lib"));
+        assert_eq!(at.read("out/lib/f"), "new");
+        assert_eq!(at.read(&format!("{target}/f")), "old");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn test_extract_keeps_symlink_followed_by_dot() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir_all("out/real");
+    at.relative_symlink_dir("real", "out/link");
+
+    let mut builder = TarRsBuilder::new(Vec::new());
+    for (name, entry_type) in [
+        ("link/./", tar_rs_crate::EntryType::Directory),
+        ("link/./f", tar_rs_crate::EntryType::Regular),
+    ] {
+        let mut header = TarRsHeader::new_gnu();
+        header.set_entry_type(entry_type);
+        header.set_mode(0o755);
+        header.set_size(0);
+        header.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_cksum();
+        builder.append(&header, std::io::empty()).unwrap();
+    }
+    at.write_bytes("dot.tar", &builder.into_inner().unwrap());
+
+    // The directory itself is still an error, as `link` is not one
+    ucmd.args(&["-xf", "../dot.tar"])
+        .current_dir(at.plus("out"))
+        .fails()
+        .code_is(2);
+
+    assert!(at.is_symlink("out/link"));
+    assert!(at.file_exists("out/real/f"));
+}
+
+#[test]
+#[cfg(unix)]
+fn test_extract_does_not_replace_symlink_outside_target_directory() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir_all("out");
+    at.mkdir_all("outside/real");
+    at.relative_symlink_dir("real", "outside/lib");
+    at.relative_symlink_dir("../outside", "out/link");
+
+    let mut builder = TarRsBuilder::new(Vec::new());
+    let mut header = TarRsHeader::new_gnu();
+    header.set_entry_type(tar_rs_crate::EntryType::Directory);
+    header.set_mode(0o755);
+    header.set_size(0);
+    builder
+        .append_data(&mut header, "link/lib/", std::io::empty())
+        .unwrap();
+    at.write_bytes("lib.tar", &builder.into_inner().unwrap());
+
+    ucmd.args(&["-xf", "../lib.tar"])
+        .current_dir(at.plus("out"))
+        .fails()
+        .code_is(2);
+
+    assert!(at.is_symlink("outside/lib"));
+}
+
+#[test]
 fn test_extract_nonexistent_archive() {
     new_ucmd!()
         .args(&["-xf", "nonexistent.tar"])

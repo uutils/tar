@@ -162,3 +162,20 @@ fn test_uumain_dispatches_zstd_create_list_extract() {
         "hello"
     );
 }
+
+// --- parse_mtime ---
+
+#[test]
+fn test_parse_mtime_dates() {
+    for (value, seconds) in [
+        ("@300", 300),
+        ("@+300", 300),
+        ("@ 300", 300),
+        ("@119.9", 119),
+        ("2001-09-09 01:46:40 UTC", 1_000_000_000),
+        ("2001-09-09 01:46:59.999 UTC", 1_000_000_019),
+        ("2008-01-10T21:20:00Z", 1_200_000_000),
+    ] {
+        assert_eq!(parse_mtime(Path::new(value)).unwrap(), seconds, "{value}");
+    }
+}

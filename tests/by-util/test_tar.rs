@@ -551,7 +551,6 @@ fn test_create_does_not_follow_symlinks() {
     assert!(!result.stdout_str().contains("dir_link/"));
 }
 
-#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 struct ListedEntry {
     mode: String,
@@ -561,7 +560,6 @@ struct ListedEntry {
     name: String,
 }
 
-#[cfg(unix)]
 fn list_verbose(at: &uutests::util::AtPath, archive: &str) -> Vec<ListedEntry> {
     let result = new_ucmd!()
         // chrono reads TZ on Unix only
@@ -587,14 +585,26 @@ fn list_verbose(at: &uutests::util::AtPath, archive: &str) -> Vec<ListedEntry> {
     entries
 }
 
-#[cfg(unix)]
+/// How `list_verbose` shows a time, in the time zone it runs with.
 fn listed_time(secs: i64) -> String {
-    use chrono::TimeZone;
-    chrono::Utc
-        .timestamp_opt(secs, 0)
+    let time = chrono::DateTime::from_timestamp(secs, 0).unwrap();
+    let format = "%Y-%m-%d %H:%M";
+    if cfg!(unix) {
+        time.format(format).to_string()
+    } else {
+        time.with_timezone(&chrono::Local)
+            .format(format)
+            .to_string()
+    }
+}
+
+fn set_mtime(at: &uutests::util::AtPath, name: &str, secs: u64) {
+    std::fs::File::options()
+        .write(true)
+        .open(at.plus(name))
         .unwrap()
-        .format("%Y-%m-%d %H:%M")
-        .to_string()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        .unwrap();
 }
 
 #[test]
@@ -606,12 +616,7 @@ fn test_create_entries_keep_their_metadata() {
     at.mkdir("dir");
     at.write("dir/file", "hello");
     at.set_mode("dir/file", 0o640);
-    std::fs::File::options()
-        .write(true)
-        .open(at.plus("dir/file"))
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
-        .unwrap();
+    set_mtime(&at, "dir/file", 1_000_000_000);
     std::os::unix::fs::symlink("file", at.plus("dir/link")).unwrap();
     at.set_mode("dir", 0o750);
 
@@ -796,6 +801,80 @@ fn test_create_absolute_path() {
         .succeeds()
         .stdout_contains(expected_prefix)
         .stdout_contains(expected_trimmed_path);
+}
+
+#[test]
+fn test_create_mtime() {
+    let at = &at_and_ucmd!().0;
+    at.mkdir("dir");
+    at.write("new", "a");
+    at.write("old", "a");
+    at.write("ref", "a");
+    set_mtime(at, "new", 1_893_456_000);
+    set_mtime(at, "old", 946_684_800);
+    set_mtime(at, "ref", 1_200_000_000);
+
+    // The mtimes of dir (which is new too), new and old.
+    for (args, expected) in [
+        (&["--mtime=@1000000000"][..], [1_000_000_000; 3]),
+        (
+            &["--mtime", "2001-09-09 03:46:40 +0200"],
+            [1_000_000_000; 3],
+        ),
+        (&["--mtime=./ref"], [1_200_000_000; 3]),
+        (
+            &["--mtime=@1500000000", "--clamp-mtime"],
+            [1_500_000_000, 1_500_000_000, 946_684_800],
+        ),
+        (
+            &["--clamp-mtime", "--mtime=./ref"],
+            [1_200_000_000, 1_200_000_000, 946_684_800],
+        ),
+    ] {
+        new_ucmd!()
+            .args(args)
+            .args(&["-cf", "archive.tar", "dir", "new", "old"])
+            .current_dir(at.as_string())
+            .succeeds()
+            .no_output();
+
+        let mtimes: Vec<_> = list_verbose(at, "archive.tar")
+            .into_iter()
+            .map(|entry| entry.mtime)
+            .collect();
+        assert_eq!(mtimes, expected.map(listed_time), "{args:?}");
+    }
+}
+
+#[test]
+fn test_create_mtime_errors() {
+    let at = &at_and_ucmd!().0;
+    at.write("file", "a");
+
+    for (option, error) in [
+        ("--mtime=garbage", "unknown date format 'garbage'"),
+        ("--mtime=@1e3", "unknown date format '@1e3'"),
+        ("--mtime=", "unknown date format ''"),
+        ("--mtime=@-1", "@-1: mtime before 1970 is not supported"),
+        (
+            "--mtime=./nope",
+            "./nope: Cannot stat: No such file or directory",
+        ),
+        ("--mtime=./nope", "Date sample file not found"),
+        (
+            "--clamp-mtime",
+            "--clamp-mtime needs a date specified using --mtime",
+        ),
+    ] {
+        new_ucmd!()
+            .args(&[option, "-cf", "archive.tar", "file"])
+            .current_dir(at.as_string())
+            .fails()
+            .code_is(2)
+            .stderr_contains(error)
+            .stderr_does_not_contain("not recoverable");
+        assert!(!at.file_exists("archive.tar"), "{option}");
+    }
 }
 
 // Extract operation tests

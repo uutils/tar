@@ -3,8 +3,10 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-use std::io::{Cursor, Read, Write};
+use std::env::consts::EXE_SUFFIX;
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{self, PathBuf};
+use std::process::Stdio;
 
 use tar_rs_crate::{Archive as TarRsArchive, Builder as TarRsBuilder, Header as TarRsHeader};
 use uutests::{at_and_ucmd, new_ucmd};
@@ -2280,4 +2282,90 @@ fn test_extract_invalid_gzip_archive_fails() {
     at.write("invalid.tar.gz", "definitely not gzip");
 
     ucmd.args(&["-xf", "invalid.tar.gz"]).fails().code_is(2);
+}
+
+// A file that changes while it is archived
+
+/// Checks that the archive is valid when `change` modifies `f` while it is read.
+fn check_file_changed_while_read(change: impl FnOnce(std::fs::File), message: &str) {
+    // More than the pipe and the buffers hold, so tar cannot have read all of it.
+    const SIZE: usize = 4 * 1024 * 1024;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write_bytes("f", &vec![b'x'; SIZE]);
+    at.write("z", "z");
+    // Not append mode, which cannot shrink a file on Windows.
+    let open = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(at.plus("f"))
+            .unwrap()
+    };
+    // An old time, so that any change to the file moves it.
+    open().set_modified(std::time::UNIX_EPOCH).unwrap();
+
+    let mut child = ucmd
+        .args(&["-cvf", "-", "f", "z"])
+        .set_stdout(Stdio::piped())
+        .run_no_wait();
+    let mut archive = child.stdout_exact_bytes(TAR_BLOCK_SIZE);
+    let mut file = open();
+    file.seek(SeekFrom::End(0)).unwrap();
+    change(file);
+    let result = child.wait().unwrap();
+    result
+        .code_is(1)
+        .stderr_is(format!("f\ntarapp{EXE_SUFFIX}: {message}\nz\n"));
+    archive.extend_from_slice(result.stdout());
+    at.write_bytes("archive.tar", &archive);
+
+    let listing = new_ucmd!()
+        .args(&["-tvf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds();
+    let members: Vec<_> = listing
+        .stdout_str()
+        .lines()
+        .map(|line| {
+            let columns: Vec<_> = line.split_whitespace().collect();
+            (columns[2], columns[columns.len() - 1])
+        })
+        .collect();
+    assert_eq!(members, [(SIZE.to_string().as_str(), "f"), ("1", "z")]);
+}
+
+#[test]
+fn test_create_file_grows_while_read() {
+    // A whole header, which would be read back as one more member.
+    let mut header = TarRsHeader::new_gnu();
+    header.set_path("injected").unwrap();
+    header.set_size(0);
+    header.set_cksum();
+    check_file_changed_while_read(
+        |mut file| file.write_all(header.as_bytes()).unwrap(),
+        "f: file changed as we read it",
+    );
+}
+
+#[test]
+fn test_create_file_shrinks_while_read() {
+    check_file_changed_while_read(
+        |file| file.set_len(3 * 1024 * 1024).unwrap(),
+        "f: File shrank by 1048576 bytes; padding with zeros",
+    );
+    check_file_changed_while_read(
+        |file| file.set_len(4 * 1024 * 1024 - 1).unwrap(),
+        "f: File shrank by 1 byte; padding with zeros",
+    );
+}
+
+#[test]
+fn test_create_file_modified_while_read_keeps_its_size() {
+    check_file_changed_while_read(
+        |mut file| {
+            file.rewind().unwrap();
+            file.write_all(b"y").unwrap();
+        },
+        "f: file changed as we read it",
+    );
 }

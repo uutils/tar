@@ -14,6 +14,7 @@ use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use uucore::error::UResult;
 use uucore::format_usage;
+use uucore::fs::FileInformation;
 
 const ABOUT: &str = "an archiving utility";
 const USAGE: &str = "tar key [FILE...]\n       tar {-c|-t|-x} [-v] -f ARCHIVE [FILE...]";
@@ -217,7 +218,9 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             ));
         }
 
-        let options = operations::create::CreateOptions {
+        let mut options = operations::create::CreateOptions {
+            // Standard output, unless `-f` names a file
+            archive: FileInformation::from_file(&io::stdout()).ok(),
             allow_absolute,
             verbose,
             recursive,
@@ -237,6 +240,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                 path: archive_path.clone(),
                 source: e,
             })?;
+            options.archive = FileInformation::from_file(&output).ok();
             let status_output = io::stdout().lock();
             operations::create::create_archive(output, status_output, &files, &options)
         };

@@ -9,6 +9,7 @@ pub mod operations;
 
 use crate::errors::TarError;
 use clap::{arg, crate_version, ArgAction, ArgMatches, Command};
+use operations::create::MtimeChange;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -114,6 +115,52 @@ fn path_value_parser() -> impl clap::builder::TypedValueParser<Value = PathBuf> 
     clap::builder::TypedValueParser::map(clap::builder::OsStringValueParser::new(), PathBuf::from)
 }
 
+/// What `--mtime` and `--clamp-mtime` ask for.
+fn mtime_option(matches: &ArgMatches) -> UResult<MtimeChange> {
+    let clamp = matches.get_flag("clamp-mtime");
+    match matches.get_one::<PathBuf>("mtime") {
+        Some(value) if clamp => Ok(MtimeChange::Clamp(parse_mtime(value)?)),
+        Some(value) => Ok(MtimeChange::Set(parse_mtime(value)?)),
+        None if clamp => Err(usage_error(
+            2,
+            "--clamp-mtime needs a date specified using --mtime",
+        )),
+        None => Ok(MtimeChange::Keep),
+    }
+}
+
+/// Parses a `--mtime` value: a date, or a file name if it starts with `/` or `.`.
+fn parse_mtime(value: &Path) -> UResult<u64> {
+    let text = value.to_string_lossy();
+    let seconds = if text.starts_with(['/', '.']) {
+        file_mtime(value)?
+    } else {
+        match parse_datetime::parse_datetime(&*text) {
+            // GNU tar reads "" as midnight, parse_datetime as now.
+            Ok(date) if !text.is_empty() => date.unix_epoch_second(),
+            _ => return Err(usage_error(2, format!("unknown date format '{text}'"))),
+        }
+    };
+    // GNU tar can store an earlier time.
+    u64::try_from(seconds)
+        .map_err(|_| usage_error(2, format!("{text}: mtime before 1970 is not supported")))
+}
+
+fn file_mtime(path: &Path) -> UResult<i64> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(source) => {
+            errors::report_recoverable(&TarError::CannotStat {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            return Err(usage_error(2, "Date sample file not found"));
+        }
+    };
+    let modified = metadata.modified().map_err(TarError::Io)?;
+    Ok(chrono::DateTime::<chrono::Utc>::from(modified).timestamp())
+}
+
 /// Builds a usage error with the given exit status. Like GNU tar, it is not
 /// followed by "Error is not recoverable": recording the code first tells the
 /// binary that this is not a fatal runtime error.
@@ -183,6 +230,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     } else {
         None
     };
+    let mtime = mtime_option(&matches)?;
 
     // Handle extract operation
     if matches.get_flag("extract") {
@@ -222,6 +270,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             verbose,
             recursive,
             compression: explicit_compression.unwrap_or(CompressionMode::None),
+            mtime,
         };
         let output_is_stdout = archive_path == Path::new("-");
         return if output_is_stdout {
@@ -345,6 +394,10 @@ pub fn uu_app() -> Command {
             // Common options
             arg!(-v --verbose "Verbosely list files processed"),
             arg!(--"no-recursion" "Avoid descending automatically in directories"),
+            arg!(--mtime <VALUE> "Use DATE-OR-FILE as the mtime of every archived entry")
+                .value_name("DATE-OR-FILE")
+                .value_parser(path_value_parser()),
+            arg!(--"clamp-mtime" "Only lower the mtimes newer than --mtime to that time"),
             // Member selection for -x/-t is not supported yet, so refuse it there.
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")
                 .conflicts_with_all(["extract", "list"])

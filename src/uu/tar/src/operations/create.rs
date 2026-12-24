@@ -4,11 +4,13 @@
 // file that was distributed with this source code.
 
 use crate::compression::ArchiveWriter;
-use crate::errors::{finish_after_previous_errors, report_recoverable, TarError};
+use crate::errors::{
+    finish_after_previous_errors, report_file_change, report_recoverable, TarError,
+};
 use crate::CompressionMode;
 use std::collections::VecDeque;
 use std::fs::{self, Metadata};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::Component::{self, ParentDir, Prefix, RootDir};
 use std::path::{self, Path, PathBuf};
 use tar::{Builder, Header, HeaderMode};
@@ -170,10 +172,7 @@ fn append_entry<W: Write>(
 ) -> Result<(), TarError> {
     let file_type = metadata.file_type();
     if file_type.is_file() {
-        // Stat the opened file, so the size matches the data read.
-        let file = fs::File::open(src)?;
-        let mut header = entry_header(&file.metadata()?);
-        return Ok(builder.append_data(&mut header, name, file)?);
+        return append_file(builder, src, name);
     }
     let mut header = entry_header(metadata);
     if file_type.is_dir() {
@@ -182,6 +181,35 @@ fn append_entry<W: Write>(
         builder.append_link(&mut header, name, fs::read_link(src)?)?;
     } else {
         append_special(builder, header, src, name, metadata)?;
+    }
+    Ok(())
+}
+
+/// Adds a regular file, cut or padded to the size in its header if it changes.
+fn append_file<W: Write>(
+    builder: &mut Builder<W>,
+    src: &Path,
+    name: &Path,
+) -> Result<(), TarError> {
+    let file = fs::File::open(src)?;
+    let metadata = file.metadata()?;
+    let size = metadata.len();
+    let mut contents = (&file).take(size);
+    let padded = contents.by_ref().chain(io::repeat(0)).take(size);
+    builder.append_data(&mut entry_header(&metadata), name, padded)?;
+
+    let missing = contents.limit();
+    if missing > 0 {
+        return report_file_change(&TarError::FileShrank {
+            path: src.to_path_buf(),
+            missing,
+        });
+    }
+    let after = file.metadata()?;
+    if after.len() != size || after.modified().ok() != metadata.modified().ok() {
+        return report_file_change(&TarError::FileChanged {
+            path: src.to_path_buf(),
+        });
     }
     Ok(())
 }

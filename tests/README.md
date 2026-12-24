@@ -48,6 +48,6 @@ cargo test test_name
 We follow GNU tar conventions for exit codes:
 
 * **0**: Success.
-* **1**: Some files differ (used in compare mode, not yet implemented).
+* **1**: A file changed while it was archived, or some files differ (used in compare mode, not yet implemented).
 * **2**: Fatal error (file not found, permission denied, conflicting options like `-c -x`, invalid option values).
 * **64**: Command line usage error (unknown option, missing required argument, wrong number of values for an option).

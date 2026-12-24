@@ -64,6 +64,14 @@ pub enum TarError {
     #[error("{path} has unknown file type")]
     UnknownFileType { path: PathBuf },
 
+    /// A `--mode` value that is not a valid mode
+    #[error("Invalid mode given on option")]
+    InvalidMode,
+
+    /// `--mode` on a platform without Unix modes
+    #[error("--mode is not supported on this platform")]
+    ModeNotSupported,
+
     /// Cannot extract an archive entry
     #[error("Cannot extract '{path}': {source}")]
     CannotExtract { path: PathBuf, source: io::Error },

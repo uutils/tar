@@ -79,14 +79,6 @@ fn plain_character(ch: char) -> bool {
 
 fn write_member_name(out: &mut impl Write, path: &Path, c_locale: bool) -> io::Result<()> {
     let bytes = path.as_os_str().as_encoded_bytes();
-    if bytes
-        .iter()
-        .all(|&byte| byte.is_ascii() && plain_character(byte as char))
-        || (!c_locale
-            && std::str::from_utf8(bytes).is_ok_and(|name| name.chars().all(plain_character)))
-    {
-        return out.write_all(bytes);
-    }
     if c_locale {
         for &byte in bytes {
             write_quoted_byte(out, byte)?;

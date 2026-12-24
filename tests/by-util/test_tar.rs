@@ -791,14 +791,14 @@ fn test_list_windows_keeps_non_ascii_name_with_c_locale() {
     );
     let output = new_ucmd!()
         .args(&["-tf", "unicode-name.tar"])
+        .env("LC_ALL", "C")
         .current_dir(at.as_string())
         .succeeds();
     assert_eq!(output.stdout_str(), "é\n");
 }
 
-#[cfg(windows)]
 #[test]
-fn test_list_windows_quotes_newline_in_plain_and_verbose_output() {
+fn test_list_quotes_newline_in_plain_and_verbose_output() {
     let (at, _ucmd) = at_and_ucmd!();
     at.write_bytes(
         "newline-name.tar",

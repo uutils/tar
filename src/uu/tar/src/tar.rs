@@ -9,6 +9,7 @@ pub mod operations;
 
 use crate::errors::TarError;
 use clap::{arg, crate_version, ArgAction, ArgMatches, Command};
+use operations::create::{parse_group, parse_owner};
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -173,6 +174,10 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         }
     };
 
+    // Like GNU tar, a bad --owner or --group is an error in every mode.
+    let owner = parse_owner(matches.get_many("owner").unwrap_or_default())?;
+    let group = parse_group(matches.get_many("group").unwrap_or_default())?;
+
     let verbose = matches.get_flag("verbose");
     let allow_absolute = matches.get_flag("absolute-names");
     let recursive = !matches.get_flag("no-recursion");
@@ -222,6 +227,8 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             verbose,
             recursive,
             compression: explicit_compression.unwrap_or(CompressionMode::None),
+            owner,
+            group,
         };
         let output_is_stdout = archive_path == Path::new("-");
         return if output_is_stdout {
@@ -345,6 +352,13 @@ pub fn uu_app() -> Command {
             // Common options
             arg!(-v --verbose "Verbosely list files processed"),
             arg!(--"no-recursion" "Avoid descending automatically in directories"),
+            // The value is taken even when it starts with '-', as in GNU tar.
+            arg!(--owner <NAME> "Force NAME[:UID] as owner of added files")
+                .allow_hyphen_values(true)
+                .action(ArgAction::Append),
+            arg!(--group <NAME> "Force NAME[:GID] as group of added files")
+                .allow_hyphen_values(true)
+                .action(ArgAction::Append),
             // Member selection for -x/-t is not supported yet, so refuse it there.
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")
                 .conflicts_with_all(["extract", "list"])

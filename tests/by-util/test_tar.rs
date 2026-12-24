@@ -551,7 +551,6 @@ fn test_create_does_not_follow_symlinks() {
     assert!(!result.stdout_str().contains("dir_link/"));
 }
 
-#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 struct ListedEntry {
     mode: String,
@@ -561,7 +560,6 @@ struct ListedEntry {
     name: String,
 }
 
-#[cfg(unix)]
 fn list_verbose(at: &uutests::util::AtPath, archive: &str) -> Vec<ListedEntry> {
     let result = new_ucmd!()
         // chrono reads TZ on Unix only
@@ -796,6 +794,88 @@ fn test_create_absolute_path() {
         .succeeds()
         .stdout_contains(expected_prefix)
         .stdout_contains(expected_trimmed_path);
+}
+
+#[test]
+fn test_create_owner_and_group() {
+    let at = &at_and_ucmd!().0;
+    at.mkdir("dir");
+    at.write("dir/file", "a");
+    let long_name = format!("--owner={}:7", "u".repeat(40));
+
+    for (args, expected) in [
+        (
+            &["--owner=nosuchuser:7", "--group=nosuchgroup:9"][..],
+            "nosuchuser/nosuchgroup",
+        ),
+        (&["--owner", "root:0", "--group", "root:0"], "root/root"),
+        (&["--owner=u:7", "--owner=:5", "--group=g:9"], "u/g"),
+        (&["--owner", "-1", "--group=g:9"], "-1/g"),
+        (
+            &["--owner=:2147483648", "--group=:2147483649"],
+            "2147483648/2147483649",
+        ),
+        (
+            &[&long_name, "--group=g:9"],
+            &format!("{}/g", "u".repeat(31)),
+        ),
+    ] {
+        new_ucmd!()
+            .args(args)
+            .args(&["-cf", "archive.tar", "dir"])
+            .current_dir(at.as_string())
+            .succeeds()
+            .no_output();
+
+        let owners: Vec<_> = list_verbose(at, "archive.tar")
+            .into_iter()
+            .map(|entry| entry.owner)
+            .collect();
+        assert_eq!(owners, [expected, expected], "{args:?}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_owner_keeps_the_other_ids() {
+    use std::os::unix::fs::MetadataExt;
+
+    let at = &at_and_ucmd!().0;
+    at.write("file", "a");
+    let metadata = at.metadata("file");
+    let (uid, gid) = (metadata.uid(), metadata.gid());
+
+    for (option, expected) in [
+        ("--owner=nosuchuser:7", format!("nosuchuser/{gid}")),
+        ("--group=nosuchgroup:9", format!("{uid}/nosuchgroup")),
+        ("--owner=", format!("{uid}/{gid}")),
+    ] {
+        new_ucmd!()
+            .args(&[option, "-cf", "archive.tar", "file"])
+            .current_dir(at.as_string())
+            .succeeds()
+            .no_output();
+        assert_eq!(list_verbose(at, "archive.tar")[0].owner, expected);
+    }
+}
+
+#[test]
+fn test_owner_and_group_invalid_id() {
+    let at = &at_and_ucmd!().0;
+    at.write("file", "a");
+
+    for option in ["--owner=root:abc", "--group=root:abc"] {
+        for operation in ["-cf", "-tf"] {
+            new_ucmd!()
+                .args(&[option, operation, "archive.tar", "file"])
+                .current_dir(at.as_string())
+                .fails()
+                .code_is(2)
+                .stderr_contains("abc: Invalid owner or group ID")
+                .stderr_does_not_contain("Cannot open");
+            assert!(!at.file_exists("archive.tar"), "{option}");
+        }
+    }
 }
 
 // Extract operation tests

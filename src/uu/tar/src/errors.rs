@@ -84,6 +84,10 @@ pub enum TarError {
     #[error("{path}: Member name contains '..'")]
     MemberNameContainsDotDot { path: PathBuf },
 
+    /// A numeric ID in an `--owner` or `--group` value that is not a valid ID
+    #[error("{value}: Invalid owner or group ID")]
+    InvalidOwnerOrGroupId { value: String },
+
     /// Errors that were reported earlier and recovered from
     #[error("Exiting with failure status due to previous errors")]
     PreviousErrors,

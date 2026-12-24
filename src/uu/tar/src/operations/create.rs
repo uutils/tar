@@ -12,7 +12,12 @@ use std::io::{self, BufWriter, Write};
 use std::path::Component::{self, ParentDir, Prefix, RootDir};
 use std::path::{self, Path, PathBuf};
 use tar::{Builder, Header, HeaderMode};
+#[cfg(unix)]
+use uucore::entries::{gid2grp, grp2gid, uid2usr, usr2uid};
 use uucore::error::UResult;
+
+#[cfg(not(unix))]
+use self::{uid2usr as gid2grp, usr2uid as grp2gid};
 
 #[derive(Clone, Debug)]
 pub struct CreateOptions {
@@ -20,6 +25,8 @@ pub struct CreateOptions {
     pub verbose: bool,
     pub recursive: bool,
     pub compression: CompressionMode,
+    pub owner: Identity,
+    pub group: Identity,
 }
 
 impl Default for CreateOptions {
@@ -29,8 +36,76 @@ impl Default for CreateOptions {
             verbose: false,
             recursive: true,
             compression: CompressionMode::None,
+            owner: Identity::default(),
+            group: Identity::default(),
         }
     }
+}
+
+/// What `--owner` or `--group` sets; `None` keeps the file's own.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Identity {
+    /// Empty for an ID without a name.
+    pub name: Option<String>,
+    pub id: Option<u32>,
+}
+
+/// The longest user or group name GNU tar writes.
+const MAX_NAME_LEN: usize = 31;
+
+pub fn parse_owner<'a>(values: impl Iterator<Item = &'a String>) -> Result<Identity, TarError> {
+    parse_identity(values, usr2uid, uid2usr)
+}
+
+pub fn parse_group<'a>(values: impl Iterator<Item = &'a String>) -> Result<Identity, TarError> {
+    parse_identity(values, grp2gid, gid2grp)
+}
+
+/// Applies the values in order; an ID alone keeps the name of an earlier one.
+fn parse_identity<'a>(
+    values: impl Iterator<Item = &'a String>,
+    id_of: impl Fn(&str) -> io::Result<u32>,
+    name_of: impl Fn(u32) -> io::Result<String>,
+) -> Result<Identity, TarError> {
+    let parse_id = |text: &str| {
+        text.trim_start()
+            .parse()
+            .map_err(|_| TarError::InvalidOwnerOrGroupId {
+                value: text.to_string(),
+            })
+    };
+    let mut identity = Identity::default();
+    for value in values {
+        let (name, id) = match value.split_once(':') {
+            Some(("", id)) => (None, Some(parse_id(id)?)),
+            Some((name, id)) => (Some(name), Some(parse_id(id)?)),
+            None if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                (None, Some(parse_id(value)?))
+            }
+            // uucore would take "+5" for an ID.
+            None if value.starts_with('+') => (Some(value.as_str()), None),
+            None => (Some(value.as_str()), id_of(value).ok()),
+        };
+        // GNU tar reads this ID as "keep the file's own".
+        identity.id = id.filter(|&id| id != u32::MAX);
+        if let Some(name) = name {
+            identity.name = Some(name.to_string());
+        }
+    }
+    if identity.name.is_none() {
+        identity.name = identity.id.map(|id| name_of(id).unwrap_or_default());
+    }
+    Ok(identity)
+}
+
+#[cfg(not(unix))]
+fn usr2uid(_name: &str) -> io::Result<u32> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(unix))]
+fn uid2usr(_id: u32) -> io::Result<String> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Create a tar archive from the specified files
@@ -59,6 +134,7 @@ pub fn create_archive(
         verbose,
         recursive,
         compression,
+        ..
     } = *options;
     let output = BufWriter::new(output);
     let mut status_output = BufWriter::new(status_output);
@@ -99,11 +175,17 @@ pub fn create_archive(
         if metadata.is_dir() {
             if recursive {
                 // If it's a directory, recursively add all contents
-                append_tree(&mut builder, path, &normalized_name)
+                append_tree(&mut builder, path, &normalized_name, options)
             } else {
                 // --no-recursion: the directory entry only, named with a trailing
                 // slash like the top directory added by append_tree
-                append_entry(&mut builder, path, &normalized_name.join(""), &metadata)
+                append_entry(
+                    &mut builder,
+                    path,
+                    &normalized_name.join(""),
+                    &metadata,
+                    options,
+                )
             }
             .map_err(|e| {
                 with_io_context(e, |source| TarError::CannotAddDirectory {
@@ -113,12 +195,14 @@ pub fn create_archive(
             })?;
         } else {
             // For files and symlinks, add them directly
-            append_entry(&mut builder, path, &normalized_name, &metadata).map_err(|e| {
-                with_io_context(e, |source| TarError::CannotAddFile {
-                    path: path.to_path_buf(),
-                    source,
-                })
-            })?;
+            append_entry(&mut builder, path, &normalized_name, &metadata, options).map_err(
+                |e| {
+                    with_io_context(e, |source| TarError::CannotAddFile {
+                        path: path.to_path_buf(),
+                        source,
+                    })
+                },
+            )?;
         }
     }
 
@@ -141,6 +225,7 @@ fn append_tree<W: Write>(
     builder: &mut Builder<W>,
     src: &Path,
     name: &Path,
+    options: &CreateOptions,
 ) -> Result<(), TarError> {
     let mut stack = vec![src.to_path_buf()];
     while let Some(entry) = stack.pop() {
@@ -152,10 +237,10 @@ fn append_tree<W: Write>(
             }
             // `/` with the leading slash stripped has no name of its own.
             if entry_name != Path::new("") {
-                append_entry(builder, &entry, &entry_name, &metadata)?;
+                append_entry(builder, &entry, &entry_name, &metadata, options)?;
             }
         } else {
-            append_entry(builder, &entry, &entry_name, &metadata)?;
+            append_entry(builder, &entry, &entry_name, &metadata, options)?;
         }
     }
     Ok(())
@@ -167,15 +252,16 @@ fn append_entry<W: Write>(
     src: &Path,
     name: &Path,
     metadata: &Metadata,
+    options: &CreateOptions,
 ) -> Result<(), TarError> {
     let file_type = metadata.file_type();
     if file_type.is_file() {
         // Stat the opened file, so the size matches the data read.
         let file = fs::File::open(src)?;
-        let mut header = entry_header(&file.metadata()?);
+        let mut header = entry_header(&file.metadata()?, options)?;
         return Ok(builder.append_data(&mut header, name, file)?);
     }
-    let mut header = entry_header(metadata);
+    let mut header = entry_header(metadata, options)?;
     if file_type.is_dir() {
         builder.append_data(&mut header, name, io::empty())?;
     } else if file_type.is_symlink() {
@@ -186,10 +272,31 @@ fn append_entry<W: Write>(
     Ok(())
 }
 
-fn entry_header(metadata: &Metadata) -> Header {
+fn entry_header(metadata: &Metadata, options: &CreateOptions) -> io::Result<Header> {
     let mut header = Header::new_gnu();
     header.set_metadata_in_mode(metadata, HeaderMode::Complete);
-    header
+    if let Some(id) = options.owner.id {
+        header.set_uid(u64::from(id));
+    }
+    if let Some(name) = &options.owner.name {
+        header.set_username(fit_name(name))?;
+    }
+    if let Some(id) = options.group.id {
+        header.set_gid(u64::from(id));
+    }
+    if let Some(name) = &options.group.name {
+        header.set_groupname(fit_name(name))?;
+    }
+    Ok(header)
+}
+
+/// `name` cut to the length of a header name field, at a character boundary.
+fn fit_name(name: &str) -> &str {
+    let mut end = name.len().min(MAX_NAME_LEN);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
 }
 
 #[cfg(unix)]

@@ -39,11 +39,9 @@ pub fn extract_archive(
     archive.set_preserve_permissions(preserve_permissions);
     // The tar crate applies the mask only on Unix
     #[cfg(unix)]
-    archive.set_mask(if preserve_permissions {
-        0
-    } else {
-        uucore::mode::get_umask()
-    });
+    if !preserve_permissions {
+        archive.set_mask(uucore::mode::get_umask());
+    }
     let mut out = BufWriter::new(io::stdout().lock());
 
     // Members that were refused are reported as they are met; like GNU tar, the

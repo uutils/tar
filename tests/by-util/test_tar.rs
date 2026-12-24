@@ -1067,6 +1067,47 @@ fn test_extract_reports_member_with_parent_dir_and_continues() {
 
 #[test]
 #[cfg(unix)]
+fn test_extract_read_only_directory_of_incremental_backup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("out");
+
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = TarRsBuilder::new(&mut tar_bytes);
+        // `tar -g` stores a directory as type `D` with the names in it as data
+        let mut header = TarRsHeader::new_gnu();
+        header.set_entry_type(tar_rs_crate::EntryType::new(b'D'));
+        header.set_mode(0o555);
+        header.set_size(4);
+        builder
+            .append_data(&mut header, "locked/", Cursor::new("Yf\0\0"))
+            .unwrap();
+        let mut header = TarRsHeader::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(1);
+        builder
+            .append_data(&mut header, "locked/f", Cursor::new("x"))
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    at.write_bytes("backup.tar", &tar_bytes);
+
+    ucmd.args(&["-xf", "../backup.tar"])
+        .current_dir(at.plus("out"))
+        .succeeds()
+        .no_output();
+
+    assert_eq!(at.read("out/locked/f"), "x");
+    let mode = at.metadata("out/locked").permissions().mode();
+    // Restore write permission so the test directory can be cleaned up
+    at.set_mode("out/locked", 0o755);
+    assert_eq!(mode & 0o777, 0o555);
+}
+
+#[test]
+#[cfg(unix)]
 fn test_extract_read_only_directory() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1712,6 +1753,32 @@ fn test_list_verbose_links() {
         .stdout_contains(" sym -> a.txt\n")
         .stdout_contains("\nhrw-r--r-- ")
         .stdout_contains(" hard link to a.txt\n");
+}
+
+#[test]
+fn test_list_verbose_directory_of_incremental_backup() {
+    let at = &at_and_ucmd!().0;
+
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = TarRsBuilder::new(&mut tar_bytes);
+        let mut header = TarRsHeader::new_gnu();
+        header.set_entry_type(tar_rs_crate::EntryType::new(b'D'));
+        header.set_mode(0o755);
+        header.set_size(4);
+        builder
+            .append_data(&mut header, "dir/", Cursor::new("Yf\0\0"))
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    at.write_bytes("backup.tar", &tar_bytes);
+
+    new_ucmd!()
+        .args(&["-tvf", "backup.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_contains("drwxr-xr-x ")
+        .stdout_contains(" dir/\n");
 }
 
 #[test]

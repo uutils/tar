@@ -77,6 +77,7 @@ fn format_verbose_entry<R: Read>(
         tar::EntryType::Char => 'c',
         tar::EntryType::Block => 'b',
         tar::EntryType::Fifo => 'p',
+        _ if super::is_dump_dir(entry) => 'd',
         _ => '-',
     };
     let perm_str = display_permissions_unix(mode, false);

@@ -4,11 +4,12 @@
 // file that was distributed with this source code.
 
 use std::fmt::Display;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use tar::Entry;
 
 pub mod create;
 pub mod extract;
@@ -21,6 +22,15 @@ pub(crate) fn warn_removed_prefix(prefix: impl Display) -> io::Result<()> {
         io::stderr(),
         "tar: Removing leading `{prefix}' from member names"
     )
+}
+
+/// Whether the member is a directory in an incremental backup of GNU tar (`-g`).
+/// tar-rs doesn't know their type `D`. It makes a directory only if the name ends
+/// with a slash and the header isn't ustar, which is what GNU tar always writes.
+pub(crate) fn is_dump_dir<R: Read>(entry: &Entry<R>) -> bool {
+    entry.header().entry_type().as_byte() == b'D'
+        && entry.header().as_ustar().is_none()
+        && entry.path_bytes().ends_with(b"/")
 }
 
 #[cfg(test)]

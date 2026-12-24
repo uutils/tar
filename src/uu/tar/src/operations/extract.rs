@@ -61,7 +61,7 @@ pub fn extract_archive(
 
         // Directories with a `..` component are not deferred, so they are
         // refused in archive order
-        if entry.header().entry_type() == EntryType::Directory
+        if (entry.header().entry_type() == EntryType::Directory || super::is_dump_dir(&entry))
             && !path.components().any(|c| c == Component::ParentDir)
         {
             directories.push((path, entry));

@@ -13,13 +13,18 @@ use std::path::Component::{self, ParentDir, Prefix, RootDir};
 use std::path::{self, Path, PathBuf};
 use tar::{Builder, Header, HeaderMode};
 use uucore::error::UResult;
+use uucore::fs::FileInformation;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CreateOptions {
     pub allow_absolute: bool,
     pub verbose: bool,
     pub recursive: bool,
     pub compression: CompressionMode,
+    /// Remove the archived files once the archive is written
+    pub remove_files: bool,
+    /// The archive file, which is never removed, if it is not standard output
+    pub archive: Option<FileInformation>,
 }
 
 impl Default for CreateOptions {
@@ -29,6 +34,8 @@ impl Default for CreateOptions {
             verbose: false,
             recursive: true,
             compression: CompressionMode::None,
+            remove_files: false,
+            archive: None,
         }
     }
 }
@@ -48,6 +55,9 @@ impl Default for CreateOptions {
 /// - Any input file cannot be read (a missing input file is reported and
 ///   skipped, and the archive is still written)
 /// - Files cannot be added due to I/O or permission errors
+///
+/// A file that cannot be removed is reported, and the other ones are still
+/// removed.
 pub fn create_archive(
     output: impl Write,
     status_output: impl Write,
@@ -59,6 +69,8 @@ pub fn create_archive(
         verbose,
         recursive,
         compression,
+        remove_files,
+        ref archive,
     } = *options;
     let output = BufWriter::new(output);
     let mut status_output = BufWriter::new(status_output);
@@ -68,9 +80,15 @@ pub fn create_archive(
     let mut builder = Builder::new(writer);
     builder.preserve_absolute(allow_absolute);
 
-    // Set when an operand could not be archived but the rest were, so that tar
-    // ends with "Exiting with failure status due to previous errors" like GNU tar.
-    let mut missing_operand = false;
+    // Set when an operand could not be archived but the rest were, or a file
+    // could not be removed, so that tar ends with "Exiting with failure status
+    // due to previous errors".
+    let mut previous_errors = false;
+
+    // With --remove-files, what was archived, each entry after the ones it
+    // contains. Nothing is removed before the whole archive is written, so
+    // a file can still be archived again by a later operand.
+    let mut to_remove = Vec::new();
 
     // Add each file or directory to the archive
     for &path in files {
@@ -85,16 +103,31 @@ pub fn create_archive(
                     path: path.to_path_buf(),
                     source,
                 })?;
-                missing_operand = true;
+                previous_errors = true;
                 continue;
             }
         };
 
+        // Listed before archiving, so that --remove-files does not remove
+        // anything created meanwhile that was not archived.
+        let tree = if (verbose || remove_files) && recursive {
+            get_tree(path).map_err(|source| TarError::CannotAddDirectory {
+                path: path.to_path_buf(),
+                source,
+            })?
+        } else {
+            vec![path.to_path_buf()]
+        };
+
         if verbose {
-            print_verbose_tree(&mut status_output, path, recursive)?;
+            print_verbose_tree(&mut status_output, &tree)?;
         }
 
         let normalized_name = get_normalized_path(path, allow_absolute)?;
+
+        if remove_files {
+            to_remove.extend(tree.into_iter().rev());
+        }
 
         if metadata.is_dir() {
             if recursive {
@@ -129,7 +162,13 @@ pub fn create_archive(
     writer.finish()?;
     status_output.flush().map_err(TarError::Io)?;
 
-    if missing_operand {
+    for path in &to_remove {
+        if !remove_archived(path, archive.as_ref())? {
+            previous_errors = true;
+        }
+    }
+
+    if previous_errors {
         return finish_after_previous_errors();
     }
     Ok(())
@@ -243,12 +282,43 @@ fn with_io_context(err: TarError, context: impl FnOnce(io::Error) -> TarError) -
     }
 }
 
-fn print_verbose_tree(status_output: &mut impl Write, path: &Path, recursive: bool) -> UResult<()> {
-    let tree = if recursive {
-        get_tree(path)?
-    } else {
-        vec![path.to_path_buf()]
+/// Removes an archived file or (empty) directory for --remove-files, unless
+/// it is the archive itself. One that is already gone, such as a file given
+/// twice, is skipped. Returns false when it could not be removed, which is
+/// reported.
+fn remove_archived(path: &Path, archive: Option<&FileInformation>) -> UResult<bool> {
+    let Ok(metadata) = path.symlink_metadata() else {
+        return Ok(true);
     };
+    if metadata.is_file()
+        && archive.is_some_and(|archive| {
+            FileInformation::from_path(path, false).is_ok_and(|file| file == *archive)
+        })
+    {
+        return Ok(true);
+    }
+    let error = if metadata.is_dir() {
+        match fs::remove_dir(path) {
+            Err(source) if source.kind() != io::ErrorKind::NotFound => TarError::CannotRmdir {
+                path: path.to_path_buf(),
+                source,
+            },
+            _ => return Ok(true),
+        }
+    } else {
+        match fs::remove_file(path) {
+            Err(source) if source.kind() != io::ErrorKind::NotFound => TarError::CannotUnlink {
+                path: path.to_path_buf(),
+                source,
+            },
+            _ => return Ok(true),
+        }
+    };
+    report_recoverable(&error)?;
+    Ok(false)
+}
+
+fn print_verbose_tree(status_output: &mut impl Write, tree: &[PathBuf]) -> UResult<()> {
     let to_print = tree
         .iter()
         .map(|p| (is_real_dir(p), p.display().to_string()))

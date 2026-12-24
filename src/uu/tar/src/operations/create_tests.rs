@@ -110,3 +110,56 @@ fn test_create_archive_sparse_file_is_regular_entry() {
         .collect();
     assert_eq!(entries, [(tar::EntryType::Regular, size)]);
 }
+
+#[test]
+fn test_parse_owner() {
+    for (values, name, id) in [
+        (&["nosuchuser:7"][..], "nosuchuser", Some(7)),
+        (&["root: +7"], "root", Some(7)),
+        (&["nosuchuser:7", ":5"], "nosuchuser", Some(5)),
+        (&["nosuchuser:7", "5"], "nosuchuser", Some(5)),
+        (&["nosuchuser:7", "other:5"], "other", Some(5)),
+        (&["nosuchuser:7", "nosuchuser"], "nosuchuser", None),
+        (&["3000000007"], "", Some(3_000_000_007)),
+        (&["nosuchuser:4294967295"], "nosuchuser", None),
+        (&["+5"], "+5", None),
+        (&["5x"], "5x", None),
+        (&["-1"], "-1", None),
+        (&[""], "", None),
+        #[cfg(unix)]
+        (&["root"], "root", Some(0)),
+        #[cfg(unix)]
+        (&["0"], "root", Some(0)),
+        #[cfg(unix)]
+        (&[":3000000007", "0"], "root", Some(0)),
+    ] {
+        let values: Vec<_> = values.iter().map(ToString::to_string).collect();
+        let expected = Identity {
+            name: Some(name.to_string()),
+            id,
+        };
+        assert_eq!(parse_owner(values.iter()).unwrap(), expected, "{values:?}");
+    }
+    assert_eq!(parse_owner([].iter()).unwrap(), Identity::default());
+}
+
+#[test]
+fn test_parse_owner_invalid_id() {
+    for (value, invalid) in [
+        ("root:abc", "abc"),
+        ("root:4294967296", "4294967296"),
+        ("4294967296", "4294967296"),
+        ("root:5x", "5x"),
+        ("root:-1", "-1"),
+        ("root:+", "+"),
+        ("a:b:7", "b:7"),
+        ("root:", ""),
+        (":", ""),
+    ] {
+        let error = parse_owner([value.to_string()].iter()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("{invalid}: Invalid owner or group ID")
+        );
+    }
+}

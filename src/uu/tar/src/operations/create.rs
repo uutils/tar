@@ -152,7 +152,8 @@ fn append_tree<W: Write>(
             }
             // `/` with the leading slash stripped has no name of its own.
             if entry_name != Path::new("") {
-                append_entry(builder, &entry, &entry_name, &metadata)?;
+                // `join("")` adds the trailing slash, if the name has none.
+                append_entry(builder, &entry, &entry_name.join(""), &metadata)?;
             }
         } else {
             append_entry(builder, &entry, &entry_name, &metadata)?;
@@ -172,10 +173,10 @@ fn append_entry<W: Write>(
     if file_type.is_file() {
         // Stat the opened file, so the size matches the data read.
         let file = fs::File::open(src)?;
-        let mut header = entry_header(&file.metadata()?);
+        let mut header = entry_header(&file.metadata()?)?;
         return Ok(builder.append_data(&mut header, name, file)?);
     }
-    let mut header = entry_header(metadata);
+    let mut header = entry_header(metadata)?;
     if file_type.is_dir() {
         builder.append_data(&mut header, name, io::empty())?;
     } else if file_type.is_symlink() {
@@ -186,10 +187,17 @@ fn append_entry<W: Write>(
     Ok(())
 }
 
-fn entry_header(metadata: &Metadata) -> Header {
+fn entry_header(metadata: &Metadata) -> io::Result<Header> {
     let mut header = Header::new_gnu();
     header.set_metadata_in_mode(metadata, HeaderMode::Complete);
-    header
+    // GNU tar leaves the device fields empty, not octal zeros, for non-devices.
+    if let Some(gnu) = header.as_gnu_mut() {
+        gnu.dev_major = [0; 8];
+        gnu.dev_minor = [0; 8];
+    }
+    // The type is in the typeflag; GNU tar keeps it out of the mode field.
+    header.set_mode(header.mode()? & 0o7777);
+    Ok(header)
 }
 
 #[cfg(unix)]
@@ -213,12 +221,14 @@ fn append_special<W: Write>(
             path: src.to_path_buf(),
         });
     }
-    // The same major/minor split as the tar crate.
-    let rdev = metadata.rdev();
-    let major = ((rdev >> 32) & 0xffff_f000) | ((rdev >> 8) & 0x0000_0fff);
-    let minor = ((rdev >> 12) & 0xffff_ff00) | (rdev & 0x0000_00ff);
-    header.set_device_major(major as u32)?;
-    header.set_device_minor(minor as u32)?;
+    if !file_type.is_fifo() {
+        // The same major/minor split as the tar crate.
+        let rdev = metadata.rdev();
+        let major = ((rdev >> 32) & 0xffff_f000) | ((rdev >> 8) & 0x0000_0fff);
+        let minor = ((rdev >> 12) & 0xffff_ff00) | (rdev & 0x0000_00ff);
+        header.set_device_major(major as u32)?;
+        header.set_device_minor(minor as u32)?;
+    }
     Ok(builder.append_data(&mut header, name, io::empty())?)
 }
 

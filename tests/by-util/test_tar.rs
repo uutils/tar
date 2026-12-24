@@ -1486,6 +1486,109 @@ fn test_list_verbose_owner_and_size_columns() {
         ));
 }
 
+#[cfg(unix)]
+fn write_owner_archive(at: &uutests::util::AtPath, corrupt_uid: bool) {
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = TarRsBuilder::new(&mut tar_bytes);
+        for (name, uid, gid) in [("first.txt", 1000, 2000), ("second.txt", 0, 0)] {
+            let mut header = TarRsHeader::new_gnu();
+            header.set_mode(0o644);
+            header.set_uid(uid);
+            header.set_gid(gid);
+            header.set_mtime(0);
+            header.set_size(2);
+            header.set_username("alice").unwrap();
+            header.set_groupname("staff").unwrap();
+            if corrupt_uid && name == "first.txt" {
+                header.set_username("").unwrap();
+                header
+                    .as_gnu_mut()
+                    .unwrap()
+                    .uid
+                    .copy_from_slice(b"zzzzzzz\0");
+            }
+            header.set_cksum();
+            builder
+                .append_data(&mut header, name, std::io::repeat(0).take(2))
+                .unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    at.write_bytes("owners.tar", &tar_bytes);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_list_verbose_numeric_owner() {
+    let at = &at_and_ucmd!().0;
+    write_owner_archive(at, false);
+
+    let result = new_ucmd!()
+        .env("TZ", "UTC0")
+        .args(&["-tvf", "owners.tar", "--numeric-owner"])
+        .current_dir(at.as_string())
+        .succeeds();
+    let lines: Vec<_> = result.stdout_str().lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "-rw-r--r-- 1000/2000         2 1970-01-01 00:00 first.txt",
+            "-rw-r--r-- 0/0               2 1970-01-01 00:00 second.txt",
+        ]
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_list_verbose_without_numeric_owner_shows_names() {
+    let at = &at_and_ucmd!().0;
+    write_owner_archive(at, false);
+
+    let result = new_ucmd!()
+        .env("TZ", "UTC0")
+        .args(&["-tvf", "owners.tar"])
+        .current_dir(at.as_string())
+        .succeeds();
+    let lines: Vec<_> = result.stdout_str().lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines.iter().all(|line| line.contains(" alice/staff ")));
+}
+
+#[test]
+#[cfg(unix)]
+fn test_list_verbose_corrupt_uid_is_left_empty() {
+    let at = &at_and_ucmd!().0;
+    write_owner_archive(at, true);
+
+    let result = new_ucmd!()
+        .env("TZ", "UTC0")
+        .args(&["-tvf", "owners.tar", "--numeric-owner"])
+        .current_dir(at.as_string())
+        .succeeds();
+    let lines: Vec<_> = result.stdout_str().lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("-rw-r--r-- /2000 "));
+    assert!(lines[1].starts_with("-rw-r--r-- 0/0 "));
+}
+
+#[test]
+#[cfg(unix)]
+fn test_list_verbose_corrupt_uid_without_name_is_left_empty() {
+    let at = &at_and_ucmd!().0;
+    write_owner_archive(at, true);
+
+    let result = new_ucmd!()
+        .env("TZ", "UTC0")
+        .args(&["-tvf", "owners.tar"])
+        .current_dir(at.as_string())
+        .succeeds();
+    let lines: Vec<_> = result.stdout_str().lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("-rw-r--r-- /staff "));
+    assert!(lines[1].starts_with("-rw-r--r-- alice/staff "));
+}
+
 #[test]
 fn test_list_verbose_links() {
     let at = &at_and_ucmd!().0;

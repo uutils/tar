@@ -22,6 +22,7 @@ pub fn list_archive(
     input: impl Read,
     _archive_path: &Path,
     verbose: bool,
+    numeric_owner: bool,
     compression: CompressionMode,
 ) -> UResult<()> {
     let reader = open_archive_reader(input, compression)?;
@@ -35,7 +36,7 @@ pub fn list_archive(
         let entry = entry_result.map_err(TarError::CannotReadEntry)?;
 
         if verbose {
-            let formatted = format_verbose_entry(&entry, &mut owner_size_width)?;
+            let formatted = format_verbose_entry(&entry, numeric_owner, &mut owner_size_width)?;
             writeln!(out, "{formatted}").map_err(TarError::Io)?;
         } else {
             let path = entry.path().map_err(TarError::CannotReadEntryPath)?;
@@ -49,6 +50,7 @@ pub fn list_archive(
 
 fn format_verbose_entry<R: Read>(
     entry: &tar::Entry<'_, R>,
+    numeric_owner: bool,
     owner_size_width: &mut usize,
 ) -> Result<String, TarError> {
     let (mode, entry_type, owner, group, size, mtime) = {
@@ -56,13 +58,19 @@ fn format_verbose_entry<R: Read>(
         // Without a user or group name GNU tar shows the numeric id.
         let name_or_id = |name: Option<&str>, id: Option<u64>| match name {
             Some(name) if !name.is_empty() => name.to_owned(),
-            _ => id.unwrap_or(0).to_string(),
+            _ => id.map(|id| id.to_string()).unwrap_or_default(),
         };
         (
             header.mode().unwrap_or(0),
             header.entry_type(),
-            name_or_id(header.username().ok().flatten(), header.uid().ok()),
-            name_or_id(header.groupname().ok().flatten(), header.gid().ok()),
+            name_or_id(
+                header.username().ok().flatten().filter(|_| !numeric_owner),
+                header.uid().ok(),
+            ),
+            name_or_id(
+                header.groupname().ok().flatten().filter(|_| !numeric_owner),
+                header.gid().ok(),
+            ),
             header.size().unwrap_or(0),
             header.mtime().unwrap_or(0),
         )

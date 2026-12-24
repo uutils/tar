@@ -7,6 +7,7 @@ use crate::compression::ArchiveWriter;
 use crate::errors::{
     finish_after_previous_errors, report_file_change, report_recoverable, TarError,
 };
+use crate::exclude::Excludes;
 use crate::CompressionMode;
 use std::collections::VecDeque;
 use std::fs::{self, Metadata};
@@ -21,6 +22,7 @@ pub struct CreateOptions {
     pub allow_absolute: bool,
     pub verbose: bool,
     pub recursive: bool,
+    pub excludes: Excludes,
     pub compression: CompressionMode,
 }
 
@@ -30,6 +32,7 @@ impl Default for CreateOptions {
             allow_absolute: false,
             verbose: false,
             recursive: true,
+            excludes: Excludes::default(),
             compression: CompressionMode::None,
         }
     }
@@ -61,6 +64,7 @@ pub fn create_archive(
         verbose,
         recursive,
         compression,
+        ..
     } = *options;
     let output = BufWriter::new(output);
     let mut status_output = BufWriter::new(status_output);
@@ -75,7 +79,7 @@ pub fn create_archive(
     let mut missing_operand = false;
 
     // Add each file or directory to the archive
-    for &path in files {
+    for &path in files.iter().filter(|path| !options.excludes.matches(path)) {
         // A missing operand is reported and skipped; the other operands are
         // still archived, as with GNU tar. `symlink_metadata` does not follow
         // symlinks, so a dangling symlink is not treated as missing.
@@ -92,7 +96,7 @@ pub fn create_archive(
         };
 
         if verbose {
-            print_verbose_tree(&mut status_output, path, recursive)?;
+            print_verbose_tree(&mut status_output, path, options)?;
             // Before any message about this operand on stderr.
             status_output.flush().map_err(TarError::Io)?;
         }
@@ -102,7 +106,7 @@ pub fn create_archive(
         if metadata.is_dir() {
             if recursive {
                 // If it's a directory, recursively add all contents
-                append_tree(&mut builder, path, &normalized_name)
+                append_tree(&mut builder, path, &normalized_name, &options.excludes)
             } else {
                 // --no-recursion: the directory entry only, named with a trailing
                 // slash like the top directory added by append_tree
@@ -137,12 +141,13 @@ pub fn create_archive(
     Ok(())
 }
 
-/// Adds `src` and everything below it, `src` itself named `name/`, without
-/// following symlinks.
+/// Adds `src` and everything below it that is not excluded, `src` itself named
+/// `name/`, without following symlinks.
 fn append_tree<W: Write>(
     builder: &mut Builder<W>,
     src: &Path,
     name: &Path,
+    excludes: &Excludes,
 ) -> Result<(), TarError> {
     let mut stack = vec![src.to_path_buf()];
     while let Some(entry) = stack.pop() {
@@ -150,7 +155,10 @@ fn append_tree<W: Write>(
         let metadata = entry.symlink_metadata()?;
         if metadata.is_dir() {
             for child in fs::read_dir(&entry)? {
-                stack.push(child?.path());
+                let child = child?.path();
+                if !excludes.matches(&child) {
+                    stack.push(child);
+                }
             }
             // `/` with the leading slash stripped has no name of its own.
             if entry_name != Path::new("") {
@@ -273,9 +281,13 @@ fn with_io_context(err: TarError, context: impl FnOnce(io::Error) -> TarError) -
     }
 }
 
-fn print_verbose_tree(status_output: &mut impl Write, path: &Path, recursive: bool) -> UResult<()> {
-    let tree = if recursive {
-        get_tree(path)?
+fn print_verbose_tree(
+    status_output: &mut impl Write,
+    path: &Path,
+    options: &CreateOptions,
+) -> UResult<()> {
+    let tree = if options.recursive {
+        get_tree(path, &options.excludes)?
     } else {
         vec![path.to_path_buf()]
     };
@@ -318,7 +330,7 @@ fn is_real_dir(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_dir())
 }
 
-fn get_tree(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+fn get_tree(path: &Path, excludes: &Excludes) -> Result<Vec<PathBuf>, std::io::Error> {
     let mut paths = Vec::new();
     let mut stack = VecDeque::new();
     stack.push_back(path.to_path_buf());
@@ -328,7 +340,9 @@ fn get_tree(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
         if is_real_dir(&current) {
             for entry in fs::read_dir(current)? {
                 let child = entry?.path();
-                stack.push_back(child);
+                if !excludes.matches(&child) {
+                    stack.push_back(child);
+                }
             }
         }
     }

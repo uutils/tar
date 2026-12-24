@@ -312,6 +312,66 @@ fn test_files_from_rejected_without_create() {
     }
 }
 
+/// The names in the output of `-t` or `-v`, sorted and without final slashes.
+fn sorted_names(output: &str) -> Vec<String> {
+    let output = output.replace(path::MAIN_SEPARATOR, "/");
+    let names = output.lines().map(|name| name.trim_end_matches('/'));
+    let mut names: Vec<_> = names.map(str::to_owned).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn test_create_exclude() {
+    let (at, _ucmd) = at_and_ucmd!();
+    at.mkdir_all("dir/sub");
+    for file in ["dir/a.c", "dir/a.o", "dir/sub/b.c", "other.o"] {
+        at.touch(file);
+    }
+
+    for (options, expected) in [
+        (
+            &["--exclude=*.o"][..],
+            &["dir", "dir/a.c", "dir/sub", "dir/sub/b.c"][..],
+        ),
+        (
+            &["--exclude=dir/sub", "--exclude", "a.*"],
+            &["dir", "other.o"],
+        ),
+        // A file that is left out does not have to exist.
+        (
+            &["--exclude=dir", "--exclude=miss*", "missing"],
+            &["other.o"],
+        ),
+        (&["--exclude=*"], &[]),
+    ] {
+        let created = new_ucmd!()
+            .args(&["-cvf", "archive.tar"])
+            .args(options)
+            .args(&["dir", "other.o"])
+            .current_dir(at.as_string())
+            .succeeds();
+        assert_eq!(sorted_names(created.stdout_str()), expected, "{options:?}");
+        let listed = new_ucmd!()
+            .args(&["-tf", "archive.tar"])
+            .current_dir(at.as_string())
+            .succeeds();
+        assert_eq!(sorted_names(listed.stdout_str()), expected, "{options:?}");
+    }
+}
+
+#[test]
+fn test_create_exclude_after_a_file() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.touch("a.txt");
+
+    ucmd.args(&["-cf", "archive.tar", "a.txt", "--exclude=*.o"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("--exclude has to come before the files");
+    assert!(!at.file_exists("archive.tar"));
+}
+
 #[test]
 fn test_create_single_file() {
     let (at, mut ucmd) = at_and_ucmd!();

@@ -3,8 +3,9 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{self, PathBuf};
+use std::process::Stdio;
 
 use tar_rs_crate::{Archive as TarRsArchive, Builder as TarRsBuilder, Header as TarRsHeader};
 use uutests::{at_and_ucmd, new_ucmd};
@@ -2110,4 +2111,64 @@ fn test_extract_invalid_gzip_archive_fails() {
     at.write("invalid.tar.gz", "definitely not gzip");
 
     ucmd.args(&["-xf", "invalid.tar.gz"]).fails().code_is(2);
+}
+
+// A file that changes while it is archived
+
+/// Checks that the archive is valid when `change` modifies `f` while it is read.
+fn check_file_changed_while_read(change: impl FnOnce(&std::fs::File), message: &str) {
+    // More than the pipe and the buffers hold, so tar cannot have read all of it.
+    const SIZE: usize = 4 * 1024 * 1024;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write_bytes("f", &vec![b'x'; SIZE]);
+    at.write("z", "z");
+
+    let mut child = ucmd
+        .args(&["-cf", "-", "f", "z"])
+        .set_stdout(Stdio::piped())
+        .run_no_wait();
+    let mut archive = child.stdout_exact_bytes(TAR_BLOCK_SIZE);
+    // Not append mode, which cannot shrink a file on Windows.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(at.plus("f"))
+        .unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
+    change(&file);
+    let result = child.wait().unwrap();
+    result.code_is(1).stderr_contains(message);
+    archive.extend_from_slice(result.stdout());
+
+    let sizes: Vec<_> = TarRsArchive::new(Cursor::new(archive))
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().size())
+        .collect();
+    assert_eq!(sizes, [SIZE as u64, 1]);
+}
+
+#[test]
+fn test_create_file_grows_while_read() {
+    // A whole header, which would be read back as one more member.
+    let mut header = TarRsHeader::new_gnu();
+    header.set_path("injected").unwrap();
+    header.set_size(0);
+    header.set_cksum();
+    check_file_changed_while_read(
+        |mut file| file.write_all(header.as_bytes()).unwrap(),
+        "f: file changed as we read it\n",
+    );
+}
+
+#[test]
+fn test_create_file_shrinks_while_read() {
+    check_file_changed_while_read(
+        |file| file.set_len(3 * 1024 * 1024).unwrap(),
+        "f: File shrank by 1048576 bytes; padding with zeros\n",
+    );
+    check_file_changed_while_read(
+        |file| file.set_len(4 * 1024 * 1024 - 1).unwrap(),
+        "f: File shrank by 1 byte; padding with zeros\n",
+    );
 }

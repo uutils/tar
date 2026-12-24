@@ -64,6 +64,14 @@ pub enum TarError {
     #[error("{path} has unknown file type")]
     UnknownFileType { path: PathBuf },
 
+    /// A file was modified while its data was archived
+    #[error("{path}: file changed as we read it")]
+    FileChanged { path: PathBuf },
+
+    /// A file lost its last `missing` bytes while its data was archived
+    #[error("{path}: File shrank by {missing} byte{}; padding with zeros", if *.missing == 1 { "" } else { "s" })]
+    FileShrank { path: PathBuf, missing: u64 },
+
     /// Cannot extract an archive entry
     #[error("Cannot extract '{path}': {source}")]
     CannotExtract { path: PathBuf, source: io::Error },
@@ -118,6 +126,13 @@ fn io_error_message(err: &io::Error) -> String {
 /// end with [`finish_after_previous_errors`].
 pub fn report_recoverable(err: &TarError) -> UResult<()> {
     writeln!(io::stderr(), "{}: {err}", uucore::util_name()).map_err(TarError::Io)?;
+    Ok(())
+}
+
+/// Reports a file that changed while it was archived, for exit status 1.
+pub fn report_file_change(err: &TarError) -> Result<(), TarError> {
+    writeln!(io::stderr(), "{}: {err}", uucore::util_name())?;
+    set_exit_code(1);
     Ok(())
 }
 

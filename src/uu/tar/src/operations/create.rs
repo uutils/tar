@@ -144,7 +144,7 @@ fn append_tree<W: Write>(
 ) -> Result<(), TarError> {
     let mut stack = vec![src.to_path_buf()];
     while let Some(entry) = stack.pop() {
-        let entry_name = name.join(entry.strip_prefix(src).unwrap_or(&entry));
+        let mut entry_name = name.join(entry.strip_prefix(src).unwrap_or(&entry));
         let metadata = entry.symlink_metadata()?;
         if metadata.is_dir() {
             for child in fs::read_dir(&entry)? {
@@ -152,10 +152,17 @@ fn append_tree<W: Write>(
             }
             // `/` with the leading slash stripped has no name of its own.
             if entry_name != Path::new("") {
+                // Include a trailing slash for nested directories as well as the root.
+                entry_name.push("");
                 append_entry(builder, &entry, &entry_name, &metadata)?;
             }
         } else {
-            append_entry(builder, &entry, &entry_name, &metadata)?;
+            append_entry(builder, &entry, &entry_name, &metadata).map_err(|e| {
+                with_io_context(e, |source| TarError::CannotAddFile {
+                    path: entry,
+                    source,
+                })
+            })?;
         }
     }
     Ok(())

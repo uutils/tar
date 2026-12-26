@@ -8,6 +8,8 @@ use std::path::{self, PathBuf};
 
 use tar_rs_crate::{Archive as TarRsArchive, Builder as TarRsBuilder, Header as TarRsHeader};
 use uutests::{at_and_ucmd, new_ucmd};
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use uutests::{util::TestScenario, util_name};
 
 /// Size of a single tar block in bytes (per POSIX specification).
 // TODO: This should be exported from the tar crate instead of being redefined here.
@@ -1330,6 +1332,64 @@ fn test_extract_directory_structure() {
     assert!(at.file_exists("testdir/subdir/file2.txt"));
     assert_eq!(at.read("testdir/file1.txt"), "content1");
     assert_eq!(at.read("testdir/subdir/file2.txt"), "content2");
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn test_extract_restores_owner_as_root() {
+    use tar_rs_crate::EntryType;
+
+    let scene = TestScenario::new(util_name!());
+    let fakeroot_works = std::process::Command::new("fakeroot")
+        .arg("true")
+        .status()
+        .is_ok_and(|status| status.success());
+    if !fakeroot_works {
+        eprintln!("skipping: needs fakeroot");
+        return;
+    }
+
+    let mut builder = TarRsBuilder::new(Vec::new());
+    for (name, entry_type, uid, gid) in [
+        ("pax_global_header", EntryType::XGlobalHeader, 0, 0),
+        ("d/", EntryType::Directory, 10, 20),
+        ("d/f", EntryType::Regular, 33, 42),
+        ("d/l", EntryType::Symlink, 3_000_000_000, 60),
+    ] {
+        let mut header = TarRsHeader::new_gnu();
+        header.set_entry_type(entry_type);
+        header.set_mode(0o750);
+        header.set_uid(uid);
+        header.set_gid(gid);
+        header.set_size(0);
+        if entry_type == EntryType::Symlink {
+            header.set_link_name("f").unwrap();
+        }
+        builder
+            .append_data(&mut header, name, std::io::empty())
+            .unwrap();
+    }
+    // npm packages leave these fields empty
+    let mut header = TarRsHeader::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(0);
+    header.as_old_mut().uid = [0; 8];
+    header.as_old_mut().gid = [0; 8];
+    builder
+        .append_data(&mut header, "no-owner", std::io::empty())
+        .unwrap();
+    scene
+        .fixtures
+        .write_bytes("a.tar", &builder.into_inner().unwrap());
+
+    scene
+        .cmd("fakeroot")
+        .args(&["sh", "-c"])
+        .arg("\"$0\" tar -xf a.tar && stat -c '%n %a %u:%g' d d/f d/l no-owner")
+        .arg(&scene.bin_path)
+        .succeeds()
+        .no_stderr()
+        .stdout_is("d 750 10:20\nd/f 750 33:42\nd/l 777 3000000000:60\nno-owner 644 0:0\n");
 }
 
 // Round-trip tests

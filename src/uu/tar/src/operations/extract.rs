@@ -104,7 +104,7 @@ fn warn_leading_slashes(
 }
 
 /// Unpacks one entry into the current directory. Returns true when the entry
-/// was refused, which has already been reported.
+/// was refused or didn't get its owner, which has already been reported.
 fn unpack_entry<R: Read>(
     entry: &mut Entry<R>,
     path: PathBuf,
@@ -119,8 +119,46 @@ fn unpack_entry<R: Read>(
     if !unpacked {
         out.flush().map_err(TarError::Io)?;
         report_recoverable(&TarError::MemberNameContainsDotDot { path })?;
+        return Ok(true);
     }
-    Ok(!unpacked)
+    #[cfg(unix)]
+    if let Err(source) = restore_owner(entry, &path) {
+        out.flush().map_err(TarError::Io)?;
+        report_recoverable(&TarError::CannotChangeOwnership { path, source })?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Like GNU tar run by root, gives an extracted member the owner and group of the
+/// archive, but by number only. tar-rs can do that too, but then it fails on
+/// members without a number, such as those of npm packages.
+#[cfg(unix)]
+fn restore_owner<R: Read>(entry: &Entry<R>, path: &Path) -> io::Result<()> {
+    let header = entry.header();
+    if uucore::process::geteuid() != 0
+        || matches!(
+            header.entry_type(),
+            // The owner came with the first name of the file
+            EntryType::Link
+                // Not files, `git archive` writes a global header
+                | EntryType::XGlobalHeader
+                | EntryType::XHeader
+                | EntryType::GNULongName
+                | EntryType::GNULongLink
+        )
+    {
+        return Ok(());
+    }
+    let id = |field: io::Result<u64>| field.ok().and_then(|id| u32::try_from(id).ok());
+    // Where `unpack_in` put the member
+    let target: PathBuf = std::iter::once(Component::CurDir)
+        .chain(
+            path.components()
+                .filter(|c| matches!(c, Component::Normal(_))),
+        )
+        .collect();
+    std::os::unix::fs::lchown(target, id(header.uid()), id(header.gid()))
 }
 
 #[cfg(test)]

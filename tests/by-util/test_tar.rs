@@ -151,6 +151,24 @@ fn test_create_dir_verbose() {
 }
 
 #[test]
+fn test_create_nested_directory_trailing_slash() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("dir");
+    at.mkdir("dir/sub");
+    at.mkdir("dir/empty");
+    at.write("dir/sub/file", "data");
+
+    ucmd.args(&["-cf", "archive.tar", "dir"]).succeeds();
+    let listing = new_ucmd!()
+        .arg("-tf")
+        .arg(at.plus("archive.tar"))
+        .succeeds();
+    let mut names: Vec<_> = listing.stdout_str().lines().collect();
+    names.sort_unstable();
+    assert_eq!(names, ["dir/", "dir/empty/", "dir/sub/", "dir/sub/file"]);
+}
+
+#[test]
 fn test_create_no_recursion() {
     let (at, mut ucmd) = at_and_ucmd!();
     let separator = path::MAIN_SEPARATOR;

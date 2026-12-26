@@ -7,6 +7,7 @@ use crate::compression::open_archive_reader;
 use crate::errors::{finish_after_previous_errors, report_recoverable, TarError};
 use crate::CompressionMode;
 use std::collections::HashSet;
+use std::fs;
 use std::io::Read;
 use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
@@ -59,6 +60,13 @@ pub fn extract_archive(
             writeln!(out, "{}", path.display()).map_err(TarError::Io)?;
         }
 
+        if is_directory(&entry) {
+            remove_symlink(&path).map_err(|e| TarError::CannotExtract {
+                path: path.clone(),
+                source: e,
+            })?;
+        }
+
         // Directories with a `..` component are not deferred, so they are
         // refused in archive order
         if entry.header().entry_type() == EntryType::Directory
@@ -101,6 +109,46 @@ fn warn_leading_slashes(
         super::warn_removed_prefix("/".repeat(slashes)).map_err(TarError::Io)?;
     }
     Ok(())
+}
+
+/// Whether tar-rs unpacks `entry` as a directory. In headers of the oldest format
+/// and in incremental archives (type `D`) only the trailing slash says so.
+fn is_directory<R: Read>(entry: &Entry<R>) -> bool {
+    let entry_type = entry.header().entry_type();
+    entry_type == EntryType::Directory
+        || matches!(entry_type.as_byte(), b'0' | b'D')
+            && entry.header().as_ustar().is_none()
+            && entry.path_bytes().ends_with(b"/")
+}
+
+/// Like GNU tar, removes an existing symlink that has the name of a directory
+/// member, or the members below it would be written through the symlink.
+fn remove_symlink(path: &Path) -> io::Result<()> {
+    // `link/.` is the directory that the symlink leads to
+    if path.to_string_lossy().trim_end_matches('/').ends_with("/.") {
+        return Ok(());
+    }
+
+    let mut dst = PathBuf::from(".");
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => dst.push(part),
+            // `unpack_in` refuses this member
+            Component::ParentDir => return Ok(()),
+            _ => {}
+        }
+    }
+    let (Ok(metadata), Some(parent)) = (fs::symlink_metadata(&dst), dst.parent()) else {
+        return Ok(());
+    };
+    // `unpack_in` also refuses a member whose parent is a symlink that leads out
+    // of the target directory
+    if !metadata.is_symlink() || !fs::canonicalize(parent)?.starts_with(fs::canonicalize(".")?) {
+        return Ok(());
+    }
+
+    // On Windows only `remove_dir` removes a symlink to a directory
+    fs::remove_file(&dst).or_else(|e| fs::remove_dir(&dst).map_err(|_| e))
 }
 
 /// Unpacks one entry into the current directory. Returns true when the entry

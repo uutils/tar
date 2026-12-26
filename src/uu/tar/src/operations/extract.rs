@@ -150,7 +150,18 @@ fn restore_owner<R: Read>(entry: &Entry<R>, path: &Path) -> io::Result<()> {
     {
         return Ok(());
     }
-    let id = |field: io::Result<u64>| field.ok().and_then(|id| u32::try_from(id).ok());
+    let id = |field: &[u8], id: io::Result<u64>| {
+        if field.iter().all(|&b| b == 0 || b == b' ') {
+            return Ok(None);
+        }
+        id.ok()
+            .and_then(|id| u32::try_from(id).ok())
+            .map(Some)
+            .ok_or_else(|| io::Error::other(TarError::InvalidOwner))
+    };
+    let fields = header.as_old();
+    let uid = id(&fields.uid, header.uid())?;
+    let gid = id(&fields.gid, header.gid())?;
     // Where `unpack_in` put the member
     let target: PathBuf = std::iter::once(Component::CurDir)
         .chain(
@@ -158,7 +169,7 @@ fn restore_owner<R: Read>(entry: &Entry<R>, path: &Path) -> io::Result<()> {
                 .filter(|c| matches!(c, Component::Normal(_))),
         )
         .collect();
-    std::os::unix::fs::lchown(target, id(header.uid()), id(header.gid()))
+    std::os::unix::fs::lchown(target, uid, gid)
 }
 
 #[cfg(test)]

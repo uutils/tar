@@ -72,6 +72,10 @@ pub enum TarError {
     #[error("{path}: Cannot change ownership: {}", io_error_message(.source))]
     CannotChangeOwnership { path: PathBuf, source: io::Error },
 
+    /// An owner or group in the archive that isn't a number or is too big
+    #[error("invalid user or group ID")]
+    InvalidOwner,
+
     /// General tar operation error
     #[error("{0}")]
     TarOperationError(String),

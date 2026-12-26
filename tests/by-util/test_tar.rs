@@ -1195,17 +1195,20 @@ fn test_extract_directory_structure() {
     assert_eq!(at.read("testdir/subdir/file2.txt"), "content2");
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn fakeroot_works() -> bool {
+    std::process::Command::new("fakeroot")
+        .arg("true")
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 #[test]
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn test_extract_restores_owner_as_root() {
     use tar_rs_crate::EntryType;
 
-    let scene = TestScenario::new(util_name!());
-    let fakeroot_works = std::process::Command::new("fakeroot")
-        .arg("true")
-        .status()
-        .is_ok_and(|status| status.success());
-    if !fakeroot_works {
+    if !fakeroot_works() {
         eprintln!("skipping: needs fakeroot");
         return;
     }
@@ -1213,9 +1216,12 @@ fn test_extract_restores_owner_as_root() {
     let mut builder = TarRsBuilder::new(Vec::new());
     for (name, entry_type, uid, gid) in [
         ("pax_global_header", EntryType::XGlobalHeader, 0, 0),
+        ("./", EntryType::Directory, 50, 70),
         ("d/", EntryType::Directory, 10, 20),
         ("d/f", EntryType::Regular, 33, 42),
         ("d/l", EntryType::Symlink, 3_000_000_000, 60),
+        // The owner of a hard link is the one of `d/f`
+        ("d/h", EntryType::Link, 5, 6),
     ] {
         let mut header = TarRsHeader::new_gnu();
         header.set_entry_type(entry_type);
@@ -1223,8 +1229,10 @@ fn test_extract_restores_owner_as_root() {
         header.set_uid(uid);
         header.set_gid(gid);
         header.set_size(0);
-        if entry_type == EntryType::Symlink {
-            header.set_link_name("f").unwrap();
+        match entry_type {
+            EntryType::Symlink => header.set_link_name("f").unwrap(),
+            EntryType::Link => header.set_link_name("d/f").unwrap(),
+            _ => {}
         }
         builder
             .append_data(&mut header, name, std::io::empty())
@@ -1239,18 +1247,75 @@ fn test_extract_restores_owner_as_root() {
     builder
         .append_data(&mut header, "no-owner", std::io::empty())
         .unwrap();
-    scene
-        .fixtures
-        .write_bytes("a.tar", &builder.into_inner().unwrap());
+
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.write_bytes("a.tar", &builder.into_inner().unwrap());
+    at.mkdir("out");
 
     scene
         .cmd("fakeroot")
         .args(&["sh", "-c"])
-        .arg("\"$0\" tar -xf a.tar && stat -c '%n %a %u:%g' d d/f d/l no-owner")
+        .arg("\"$0\" tar -xf ../a.tar && stat -c '%n %u:%g' . && stat -c '%n %a %u:%g' d d/* no-owner")
         .arg(&scene.bin_path)
+        .current_dir(at.plus("out"))
         .succeeds()
         .no_stderr()
-        .stdout_is("d 750 10:20\nd/f 750 33:42\nd/l 777 3000000000:60\nno-owner 644 0:0\n");
+        .stdout_is(
+            ". 50:70\n\
+             d 750 10:20\n\
+             d/f 750 33:42\n\
+             d/h 750 33:42\n\
+             d/l 777 3000000000:60\n\
+             no-owner 644 0:0\n",
+        );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn test_extract_reports_invalid_owner_as_root() {
+    if !fakeroot_works() {
+        eprintln!("skipping: needs fakeroot");
+        return;
+    }
+
+    let mut builder = TarRsBuilder::new(Vec::new());
+    for (name, uid, gid) in [
+        // 2^32 + 5
+        ("big", b"\x80\0\0\x01\0\0\0\x05", b"0000042\0"),
+        ("group", b"0000033\0", b"\x80\0\0\x01\0\0\0\x05"),
+        ("negative", &[0xff; 8], b"0000042\0"),
+        ("garbage", b"garbage!", b"0000042\0"),
+        ("good", b"0000033\0", b"0000042\0"),
+    ] {
+        let mut header = TarRsHeader::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(0);
+        header.as_old_mut().uid = *uid;
+        header.as_old_mut().gid = *gid;
+        builder
+            .append_data(&mut header, name, std::io::empty())
+            .unwrap();
+    }
+
+    let scene = TestScenario::new(util_name!());
+    scene
+        .fixtures
+        .write_bytes("a.tar", &builder.into_inner().unwrap());
+
+    let result = scene
+        .cmd("fakeroot")
+        .args(&["sh", "-c"])
+        .arg("\"$0\" tar -xf a.tar; echo $?; stat -c '%n %u:%g' big group negative garbage good")
+        .arg(&scene.bin_path)
+        .succeeds();
+    result.stdout_is("2\nbig 0:0\ngroup 0:0\nnegative 0:0\ngarbage 0:0\ngood 27:34\n");
+    for name in ["big", "group", "negative", "garbage"] {
+        result.stderr_contains(format!(
+            ": {name}: Cannot change ownership: invalid user or group ID\n"
+        ));
+    }
+    result.stderr_does_not_contain("good");
 }
 
 // Round-trip tests

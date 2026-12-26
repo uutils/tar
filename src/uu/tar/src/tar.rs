@@ -268,6 +268,11 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
 /// The files to archive: the operands, with the names read from each
 /// -T/--files-from list put where the option was given.
 fn files_to_archive(matches: &ArgMatches) -> UResult<Vec<PathBuf>> {
+    let last_before = |id: &str, end: usize| matches.indices_of(id)?.filter(|&i| i < end).max();
+    // `None` sorts first, so a switch that was not given never wins.
+    let null_terminated_at =
+        |list_index: usize| last_before("null", list_index) > last_before("no-null", list_index);
+
     let mut files: Vec<(usize, PathBuf)> = Vec::new();
     if let (Some(indices), Some(operands)) = (
         matches.indices_of("files"),
@@ -280,7 +285,8 @@ fn files_to_archive(matches: &ArgMatches) -> UResult<Vec<PathBuf>> {
         matches.get_many::<PathBuf>("files-from"),
     ) {
         for (index, list) in indices.zip(lists) {
-            files.extend(read_file_list(list)?.into_iter().map(|name| (index, name)));
+            let names = read_file_list(list, null_terminated_at(index))?;
+            files.extend(names.into_iter().map(|name| (index, name)));
         }
     }
     // The sort is stable, so the names of a list keep their order.
@@ -288,10 +294,9 @@ fn files_to_archive(matches: &ArgMatches) -> UResult<Vec<PathBuf>> {
     Ok(files.into_iter().map(|(_, name)| name).collect())
 }
 
-/// Reads the file names listed one per line in `list`, or in standard input
-/// for `-`. Blank lines are skipped, and the other lines are taken as they
-/// are, spaces included.
-fn read_file_list(list: &Path) -> UResult<Vec<PathBuf>> {
+/// Reads the names in `list` (`-` for stdin), one per line or NUL-terminated.
+fn read_file_list(list: &Path, null_terminated: bool) -> UResult<Vec<PathBuf>> {
+    let terminator = if null_terminated { b'\0' } else { b'\n' };
     let content = if list == Path::new("-") {
         let mut content = Vec::new();
         io::stdin().read_to_end(&mut content).map(|_| content)
@@ -306,7 +311,7 @@ fn read_file_list(list: &Path) -> UResult<Vec<PathBuf>> {
         _ => TarError::from_io_error(source, list),
     })?;
     content
-        .split(|&byte| byte == b'\n')
+        .split(|&byte| byte == terminator)
         .filter(|line| !line.is_empty())
         .map(|line| Ok(PathBuf::from(uucore::os_str_from_bytes(line)?.into_owned())))
         .collect()
@@ -350,6 +355,14 @@ pub fn uu_app() -> Command {
                 .conflicts_with_all(["extract", "list"])
                 .action(ArgAction::Append)
                 .value_parser(clap::value_parser!(PathBuf)),
+            arg!(--null "-T reads NUL-terminated names (applies to the -T options after it)")
+                .num_args(0)
+                .default_missing_value("true")
+                .action(ArgAction::Append),
+            arg!(--"no-null" "Cancel the effect of a preceding --null")
+                .num_args(0)
+                .default_missing_value("true")
+                .action(ArgAction::Append),
             // arg!(-h --dereference "Follow symlinks"),
             // arg!(-p --"preserve-permissions" "Extract information about file permissions"),
             // Help

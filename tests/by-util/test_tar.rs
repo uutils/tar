@@ -245,6 +245,77 @@ fn test_create_files_from_stdin() {
 }
 
 #[test]
+fn test_create_files_from_null() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a b", "a");
+    at.write("-dash", "d");
+    ucmd.args(&["-cf", "archive.tar", "--null", "-T", "-"])
+        .pipe_in("a b\0\0-dash")
+        .succeeds()
+        .no_output();
+
+    new_ucmd!()
+        .arg("-tf")
+        .arg(at.plus("archive.tar"))
+        .succeeds()
+        .stdout_is("a b\n-dash\n");
+}
+
+// Windows does not allow a newline in a file name.
+#[cfg(unix)]
+#[test]
+fn test_create_files_from_null_keeps_newlines_in_names() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("nl\nname", "n");
+    ucmd.args(&["-cf", "archive.tar", "--null", "-T", "-"])
+        .pipe_in("nl\nname\0")
+        .succeeds()
+        .no_output();
+
+    new_ucmd!()
+        .arg("-tf")
+        .arg(at.plus("archive.tar"))
+        .succeeds()
+        .stdout_is("nl\nname\n");
+}
+
+#[test]
+fn test_create_files_from_null_is_positional() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a.txt", "a");
+    at.write("b.txt", "b");
+    at.write("c.txt", "c");
+    at.write("d.txt", "d");
+    at.write("lines1", "a.txt\n");
+    at.write("lines2", "d.txt\n");
+    at.write("nul1", "b.txt\0");
+    at.write("nul2", "c.txt\0");
+
+    ucmd.args(&[
+        "-cf",
+        "archive.tar",
+        "-T",
+        "lines1",
+        "--null",
+        "-T",
+        "nul1",
+        "--no-null",
+        "--files-from=lines2",
+        "--null",
+        "-T",
+        "nul2",
+    ])
+    .succeeds()
+    .no_output();
+
+    new_ucmd!()
+        .arg("-tf")
+        .arg(at.plus("archive.tar"))
+        .succeeds()
+        .stdout_is("a.txt\nb.txt\nd.txt\nc.txt\n");
+}
+
+#[test]
 fn test_create_files_from_empty_list() {
     // Unlike no operands at all, an empty list makes an empty archive.
     let (at, mut ucmd) = at_and_ucmd!();

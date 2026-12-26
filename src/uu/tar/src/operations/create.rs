@@ -6,7 +6,6 @@
 use crate::compression::ArchiveWriter;
 use crate::errors::{finish_after_previous_errors, report_recoverable, TarError};
 use crate::CompressionMode;
-use std::collections::VecDeque;
 use std::fs::{self, Metadata};
 use std::io::{self, BufWriter, Write};
 use std::path::Component::{self, ParentDir, Prefix, RootDir};
@@ -90,8 +89,8 @@ pub fn create_archive(
             }
         };
 
-        if verbose {
-            print_verbose_tree(&mut status_output, path, recursive)?;
+        if verbose && !(metadata.is_dir() && recursive) {
+            print_verbose_entry(&mut status_output, path, &metadata)?;
         }
 
         let normalized_name = get_normalized_path(path, allow_absolute)?;
@@ -99,7 +98,12 @@ pub fn create_archive(
         if metadata.is_dir() {
             if recursive {
                 // If it's a directory, recursively add all contents
-                append_tree(&mut builder, path, &normalized_name)
+                append_tree(
+                    &mut builder,
+                    path,
+                    &normalized_name,
+                    verbose.then_some(&mut status_output),
+                )
             } else {
                 // --no-recursion: the directory entry only, named with a trailing
                 // slash like the top directory added by append_tree
@@ -141,15 +145,22 @@ fn append_tree<W: Write>(
     builder: &mut Builder<W>,
     src: &Path,
     name: &Path,
+    mut verbose: Option<&mut impl Write>,
 ) -> Result<(), TarError> {
     let mut stack = vec![src.to_path_buf()];
     while let Some(entry) = stack.pop() {
         let entry_name = name.join(entry.strip_prefix(src).unwrap_or(&entry));
         let metadata = entry.symlink_metadata()?;
+        if let Some(out) = verbose.as_deref_mut() {
+            print_verbose_entry(out, &entry, &metadata)?;
+        }
         if metadata.is_dir() {
+            let first_child = stack.len();
             for child in fs::read_dir(&entry)? {
                 stack.push(child?.path());
             }
+            // Pop this directory's children in read_dir order, leaving siblings alone.
+            stack[first_child..].reverse();
             // `/` with the leading slash stripped has no name of its own.
             if entry_name != Path::new("") {
                 append_entry(builder, &entry, &entry_name, &metadata)?;
@@ -245,26 +256,13 @@ fn with_io_context(err: TarError, context: impl FnOnce(io::Error) -> TarError) -
     }
 }
 
-fn print_verbose_tree(status_output: &mut impl Write, path: &Path, recursive: bool) -> UResult<()> {
-    let tree = if recursive {
-        get_tree(path)?
+fn print_verbose_entry(out: &mut impl Write, path: &Path, metadata: &Metadata) -> io::Result<()> {
+    let suffix = if metadata.is_dir() {
+        path::MAIN_SEPARATOR_STR
     } else {
-        vec![path.to_path_buf()]
+        ""
     };
-    let to_print = tree
-        .iter()
-        .map(|p| (is_real_dir(p), p.display().to_string()))
-        .map(|(is_dir, path)| {
-            if is_dir {
-                format!("{}{}", path, path::MAIN_SEPARATOR)
-            } else {
-                path
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    writeln!(status_output, "{to_print}").map_err(TarError::Io)?;
-    Ok(())
+    writeln!(out, "{}{suffix}", path.display())
 }
 
 fn get_normalized_path(path: &Path, allow_absolute: bool) -> Result<PathBuf, TarError> {
@@ -282,30 +280,6 @@ fn get_normalized_path(path: &Path, allow_absolute: bool) -> Result<PathBuf, Tar
     } else {
         Ok(path.to_path_buf())
     }
-}
-
-/// Returns true for a directory, but not for a symlink to a directory, which
-/// is archived as a symlink.
-fn is_real_dir(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|m| m.is_dir())
-}
-
-fn get_tree(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
-    let mut paths = Vec::new();
-    let mut stack = VecDeque::new();
-    stack.push_back(path.to_path_buf());
-
-    while let Some(current) = stack.pop_back() {
-        paths.push(current.clone());
-        if is_real_dir(&current) {
-            for entry in fs::read_dir(current)? {
-                let child = entry?.path();
-                stack.push_back(child);
-            }
-        }
-    }
-
-    Ok(paths)
 }
 
 fn normalize_path(path: &Path, allow_absolute: bool) -> Option<PathBuf> {

@@ -61,6 +61,8 @@ pub fn extract_archive(
         }
 
         if is_directory(&entry) {
+            // GNU tar keeps a symlink that it can't remove, and may still write
+            // the members below it through the symlink. Stop instead.
             remove_symlink(&path).map_err(|e| TarError::CannotExtract {
                 path: path.clone(),
                 source: e,

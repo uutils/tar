@@ -961,7 +961,6 @@ fn test_extract_nested_read_only_directories() {
 }
 
 #[test]
-#[cfg(unix)]
 fn test_extract_directory_replaces_symlink() {
     let mut gnu_directory = TarRsHeader::new_gnu();
     gnu_directory.set_entry_type(tar_rs_crate::EntryType::Directory);
@@ -1012,6 +1011,49 @@ fn test_extract_directory_replaces_symlink() {
 
 #[test]
 #[cfg(unix)]
+fn test_extract_stops_if_symlink_cannot_be_removed() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipping: running as root");
+        return;
+    }
+
+    let mut builder = TarRsBuilder::new(Vec::new());
+    let mut header = TarRsHeader::new_gnu();
+    header.set_entry_type(tar_rs_crate::EntryType::Directory);
+    header.set_mode(0o755);
+    header.set_size(0);
+    builder
+        .append_data(&mut header, "lib/", std::io::empty())
+        .unwrap();
+    let mut header = TarRsHeader::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(3);
+    builder
+        .append_data(&mut header, "lib/f", Cursor::new("new"))
+        .unwrap();
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir_all("out/usr/lib");
+    at.write("out/usr/lib/f", "old");
+    at.relative_symlink_dir("usr/lib", "out/lib");
+    at.write_bytes("lib.tar", &builder.into_inner().unwrap());
+    at.set_mode("out", 0o555);
+
+    let result = ucmd
+        .args(&["-xf", "../lib.tar"])
+        .current_dir(at.plus("out"))
+        .run();
+    // Restore write permission so the test directory can be cleaned up
+    at.set_mode("out", 0o755);
+
+    result
+        .code_is(2)
+        .stderr_contains("Cannot extract 'lib/': Permission denied");
+    assert!(at.is_symlink("out/lib"));
+    assert_eq!(at.read("out/usr/lib/f"), "old");
+}
+
+#[test]
 fn test_extract_keeps_symlink_followed_by_dot() {
     let (at, mut ucmd) = at_and_ucmd!();
     at.mkdir_all("out/real");
@@ -1043,7 +1085,6 @@ fn test_extract_keeps_symlink_followed_by_dot() {
 }
 
 #[test]
-#[cfg(unix)]
 fn test_extract_does_not_replace_symlink_outside_target_directory() {
     let (at, mut ucmd) = at_and_ucmd!();
     at.mkdir_all("out");

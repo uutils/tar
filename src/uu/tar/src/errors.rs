@@ -32,6 +32,10 @@ pub enum TarError {
     #[error("Cannot read archive to its end: {0}")]
     CannotFinishReading(io::Error),
 
+    /// Data that is neither padding nor another member after a gzip member
+    #[error("trailing garbage after gzip data")]
+    TrailingGarbage,
+
     /// Invalid archive format or unsupported compression stream
     #[error("{0}")]
     InvalidArchive(String),

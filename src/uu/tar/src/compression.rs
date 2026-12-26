@@ -26,7 +26,10 @@ where
 
     let reader: Box<dyn Read + 'a> = match mode {
         CompressionMode::Auto | CompressionMode::None => Box::new(BufReader::new(input)),
-        CompressionMode::Gzip => Box::new(GzipReader::new(BufReader::new(input))),
+        // The buffer size of flate2's own reader
+        CompressionMode::Gzip => {
+            Box::new(GzipReader::new(BufReader::with_capacity(32 * 1024, input)))
+        }
         CompressionMode::Zstd => Box::new(zstd::stream::read::Decoder::new(input)?),
     };
 
@@ -107,7 +110,7 @@ fn skip_zero_padding(input: &mut impl BufRead) -> io::Result<()> {
         if bytes.iter().any(|&b| b != 0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "trailing garbage after gzip data",
+                TarError::TrailingGarbage,
             ));
         }
         let len = bytes.len();

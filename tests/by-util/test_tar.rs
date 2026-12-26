@@ -16,6 +16,12 @@ use uutests::{at_and_ucmd, new_ucmd};
 // The tar crate has `BLOCK_SIZE` defined but it's marked `pub(crate)`.
 const TAR_BLOCK_SIZE: usize = 512;
 
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
 // Basic CLI tests
 
 #[test]
@@ -1145,27 +1151,19 @@ fn test_damaged_compressed_archive_fails() {
     let at = &at_and_ucmd!().0;
     at.write("file.txt", "content");
 
+    let mut builder = TarRsBuilder::new(Vec::new());
+    builder
+        .append_path_with_name(at.plus("file.txt"), "file.txt")
+        .unwrap();
+    let tar_bytes = builder.into_inner().unwrap();
+
     // A gzip file ends with a checksum and the length, a zstd frame with a
     // checksum when it has one.
-    let mut gz_bytes = Vec::new();
-    let mut zst_bytes = Vec::new();
-    {
-        let mut builder = TarRsBuilder::new(Vec::new());
-        builder
-            .append_path_with_name(at.plus("file.txt"), "file.txt")
-            .unwrap();
-        let tar_bytes = builder.into_inner().unwrap();
-
-        let mut encoder =
-            flate2::write::GzEncoder::new(&mut gz_bytes, flate2::Compression::default());
-        encoder.write_all(&tar_bytes).unwrap();
-        encoder.finish().unwrap();
-
-        let mut encoder = zstd::stream::write::Encoder::new(&mut zst_bytes, 0).unwrap();
-        encoder.include_checksum(true).unwrap();
-        encoder.write_all(&tar_bytes).unwrap();
-        encoder.finish().unwrap();
-    }
+    let gz_bytes = gzip_bytes(&tar_bytes);
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 0).unwrap();
+    encoder.include_checksum(true).unwrap();
+    encoder.write_all(&tar_bytes).unwrap();
+    let zst_bytes = encoder.finish().unwrap();
 
     for (compression, bytes) in [("--gzip", gz_bytes), ("--zstd", zst_bytes)] {
         let mut wrong_checksum = bytes.clone();
@@ -1173,14 +1171,20 @@ fn test_damaged_compressed_archive_fails() {
         wrong_checksum[checksum] ^= 1;
         let truncated = bytes[..bytes.len() - 1].to_vec();
 
-        for (archive, code) in [(bytes, 0), (wrong_checksum, 2), (truncated, 2)] {
+        let error = "Cannot read archive to its end: ";
+        for (archive, code, stderr) in [
+            (bytes, 0, ""),
+            (wrong_checksum, 2, error),
+            (truncated, 2, error),
+        ] {
             at.write_bytes("archive", &archive);
             for operation in ["-t", "-x"] {
                 new_ucmd!()
                     .args(&[operation, compression, "-f", "archive"])
                     .current_dir(at.as_string())
                     .run()
-                    .code_is(code);
+                    .code_is(code)
+                    .stderr_contains(stderr);
             }
         }
     }
@@ -2171,16 +2175,7 @@ fn test_extract_gzip_archive() {
         builder.finish().unwrap();
     }
 
-    // Gzip-compress the tar bytes
-    let mut gz_bytes = Vec::new();
-    {
-        let mut encoder =
-            flate2::write::GzEncoder::new(&mut gz_bytes, flate2::Compression::default());
-        encoder.write_all(&tar_bytes).unwrap();
-        encoder.finish().unwrap();
-    }
-
-    at.write_bytes("archive.tar.gz", &gz_bytes);
+    at.write_bytes("archive.tar.gz", &gzip_bytes(&tar_bytes));
 
     // Extract using our tar implementation
     new_ucmd!()
@@ -2210,15 +2205,7 @@ fn test_extract_gzip_archive_with_explicit_flag() {
         builder.finish().unwrap();
     }
 
-    let mut gz_bytes = Vec::new();
-    {
-        let mut encoder =
-            flate2::write::GzEncoder::new(&mut gz_bytes, flate2::Compression::default());
-        encoder.write_all(&tar_bytes).unwrap();
-        encoder.finish().unwrap();
-    }
-
-    at.write_bytes("archive.tar.gz", &gz_bytes);
+    at.write_bytes("archive.tar.gz", &gzip_bytes(&tar_bytes));
 
     new_ucmd!()
         .args(&["-zxf", &at.plus_as_string("archive.tar.gz")])
@@ -2246,17 +2233,13 @@ fn test_gzip_archive_with_several_members() {
 
     // The first member ends with the first file, the second one inside the
     // header of the second file.
-    let mut gz_bytes = Vec::new();
-    for part in [
+    let mut gz_bytes = [
         &tar_bytes[..2 * TAR_BLOCK_SIZE],
         &tar_bytes[2 * TAR_BLOCK_SIZE..2 * TAR_BLOCK_SIZE + 100],
         &tar_bytes[2 * TAR_BLOCK_SIZE + 100..],
-    ] {
-        let mut encoder =
-            flate2::write::GzEncoder::new(&mut gz_bytes, flate2::Compression::default());
-        encoder.write_all(part).unwrap();
-        encoder.finish().unwrap();
-    }
+    ]
+    .map(gzip_bytes)
+    .concat();
     // Zero bytes after the last member are padding
     gz_bytes.resize(gz_bytes.len() + TAR_BLOCK_SIZE, 0);
     at.write_bytes("archive.tar.gz", &gz_bytes);
@@ -2338,15 +2321,7 @@ fn test_list_gzip_archive() {
         builder.finish().unwrap();
     }
 
-    let mut gz_bytes = Vec::new();
-    {
-        let mut encoder =
-            flate2::write::GzEncoder::new(&mut gz_bytes, flate2::Compression::default());
-        encoder.write_all(&tar_bytes).unwrap();
-        encoder.finish().unwrap();
-    }
-
-    at.write_bytes("archive.tar.gz", &gz_bytes);
+    at.write_bytes("archive.tar.gz", &gzip_bytes(&tar_bytes));
 
     new_ucmd!()
         .args(&["-tf", &at.plus_as_string("archive.tar.gz")])
@@ -2371,15 +2346,7 @@ fn test_list_gzip_archive_with_explicit_flag() {
         builder.finish().unwrap();
     }
 
-    let mut gz_bytes = Vec::new();
-    {
-        let mut encoder =
-            flate2::write::GzEncoder::new(&mut gz_bytes, flate2::Compression::default());
-        encoder.write_all(&tar_bytes).unwrap();
-        encoder.finish().unwrap();
-    }
-
-    at.write_bytes("archive.tar.gz", &gz_bytes);
+    at.write_bytes("archive.tar.gz", &gzip_bytes(&tar_bytes));
 
     new_ucmd!()
         .args(&["-ztf", &at.plus_as_string("archive.tar.gz")])

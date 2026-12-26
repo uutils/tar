@@ -3,7 +3,7 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{self, PathBuf};
 
 use tar_rs_crate::{Archive as TarRsArchive, Builder as TarRsBuilder, Header as TarRsHeader};
@@ -1030,6 +1030,75 @@ fn test_list_truncated_zstd_archive_fails() {
 }
 
 #[test]
+fn test_damaged_compressed_archive_fails() {
+    let at = &at_and_ucmd!().0;
+    at.write("file.txt", "content");
+
+    // A gzip file ends with a checksum and the length, a zstd frame with a
+    // checksum when it has one.
+    let mut gz_bytes = Vec::new();
+    let mut zst_bytes = Vec::new();
+    {
+        let mut builder = TarRsBuilder::new(Vec::new());
+        builder
+            .append_path_with_name(at.plus("file.txt"), "file.txt")
+            .unwrap();
+        let tar_bytes = builder.into_inner().unwrap();
+
+        let mut encoder =
+            flate2::write::GzEncoder::new(&mut gz_bytes, flate2::Compression::default());
+        encoder.write_all(&tar_bytes).unwrap();
+        encoder.finish().unwrap();
+
+        let mut encoder = zstd::stream::write::Encoder::new(&mut zst_bytes, 0).unwrap();
+        encoder.include_checksum(true).unwrap();
+        encoder.write_all(&tar_bytes).unwrap();
+        encoder.finish().unwrap();
+    }
+
+    for (compression, bytes) in [("--gzip", gz_bytes), ("--zstd", zst_bytes)] {
+        let mut wrong_checksum = bytes.clone();
+        let checksum = bytes.len() - if compression == "--gzip" { 8 } else { 4 };
+        wrong_checksum[checksum] ^= 1;
+        let truncated = bytes[..bytes.len() - 1].to_vec();
+
+        for (archive, code) in [(bytes, 0), (wrong_checksum, 2), (truncated, 2)] {
+            at.write_bytes("archive", &archive);
+            for operation in ["-t", "-x"] {
+                new_ucmd!()
+                    .args(&[operation, compression, "-f", "archive"])
+                    .current_dir(at.as_string())
+                    .run()
+                    .code_is(code);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_data_after_end_of_uncompressed_archive_is_not_read() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("file.txt", "content");
+
+    let mut builder = TarRsBuilder::new(Vec::new());
+    builder
+        .append_path_with_name(at.plus("file.txt"), "file.txt")
+        .unwrap();
+    let mut bytes = builder.into_inner().unwrap();
+    let archive_len = bytes.len() as u64;
+    bytes.resize(1 << 20, b'x');
+    at.write_bytes("archive.tar", &bytes);
+
+    let mut input = std::fs::File::open(at.plus("archive.tar")).unwrap();
+    ucmd.args(&["-tf", "-"])
+        .set_stdin(input.try_clone().unwrap())
+        .succeeds()
+        .stdout_only("file.txt\n");
+    let position = input.stream_position().unwrap();
+    assert!((archive_len..bytes.len() as u64).contains(&position));
+}
+
+#[test]
 fn test_extract_warns_about_leading_slashes_once_per_prefix() {
     let (at, mut ucmd) = at_and_ucmd!();
     at.mkdir("out");
@@ -2016,6 +2085,49 @@ fn test_extract_gzip_archive_with_explicit_flag() {
 
     assert!(at.file_exists("explicit-gzfile.txt"));
     assert_eq!(at.read("explicit-gzfile.txt"), "hello from explicit gzip");
+}
+
+#[test]
+fn test_gzip_archive_with_several_members() {
+    let (at, mut ucmd) = at_and_ucmd!();
+
+    let mut builder = TarRsBuilder::new(Vec::new());
+    for name in ["file1.txt", "file2.txt"] {
+        let mut header = TarRsHeader::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(name.len() as u64);
+        builder
+            .append_data(&mut header, name, name.as_bytes())
+            .unwrap();
+    }
+    let tar_bytes = builder.into_inner().unwrap();
+
+    // The first member ends with the first file, the second one inside the
+    // header of the second file.
+    let mut gz_bytes = Vec::new();
+    for part in [
+        &tar_bytes[..2 * TAR_BLOCK_SIZE],
+        &tar_bytes[2 * TAR_BLOCK_SIZE..2 * TAR_BLOCK_SIZE + 100],
+        &tar_bytes[2 * TAR_BLOCK_SIZE + 100..],
+    ] {
+        let mut encoder =
+            flate2::write::GzEncoder::new(&mut gz_bytes, flate2::Compression::default());
+        encoder.write_all(part).unwrap();
+        encoder.finish().unwrap();
+    }
+    // Zero bytes after the last member are padding
+    gz_bytes.resize(gz_bytes.len() + TAR_BLOCK_SIZE, 0);
+    at.write_bytes("archive.tar.gz", &gz_bytes);
+
+    new_ucmd!()
+        .args(&["-tf", "archive.tar.gz"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_only("file1.txt\nfile2.txt\n");
+
+    ucmd.args(&["-xf", "archive.tar.gz"]).succeeds().no_output();
+    assert_eq!(at.read("file1.txt"), "file1.txt");
+    assert_eq!(at.read("file2.txt"), "file2.txt");
 }
 
 #[test]

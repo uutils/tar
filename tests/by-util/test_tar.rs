@@ -739,6 +739,43 @@ fn test_create_sparse_file_is_archived_as_regular_file_with_all_data() {
     assert_eq!(entries[0].size, size);
 }
 
+// Keep the files smaller than tar's output buffer. Otherwise a tar that adds its
+// own archive never ends.
+#[test]
+fn test_create_leaves_out_the_archive_itself() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("dir");
+    at.write("dir/file.txt", "content");
+    at.write("dir/archive.tar", "old");
+    at.hard_link("dir/archive.tar", "dir/link.tar");
+    let sep = path::MAIN_SEPARATOR;
+    let warning = |path: &str| format!(": {path}: archive cannot contain itself; not dumped\n");
+
+    ucmd.args(&["-cvf", "dir/archive.tar", "dir/archive.tar", "dir"])
+        .succeeds()
+        .stdout_is(format!("dir{sep}\ndir{sep}file.txt\n"))
+        .stderr_contains(warning("dir/archive.tar"))
+        .stderr_contains(warning(&format!("dir{sep}link.tar")));
+    new_ucmd!()
+        .args(&["-tf", "dir/archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is("dir/\ndir/file.txt\n");
+
+    at.remove("dir/link.tar");
+    new_ucmd!()
+        .args(&["-czf", "-", "dir"])
+        .current_dir(at.as_string())
+        .set_stdout(at.make_file("dir/archive.tar"))
+        .succeeds()
+        .stderr_contains(warning(&format!("dir{sep}archive.tar")));
+    new_ucmd!()
+        .args(&["-tzf", "dir/archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is("dir/\ndir/file.txt\n");
+}
+
 #[test]
 fn test_create_absolute_path() {
     let (at, mut ucmd) = at_and_ucmd!();

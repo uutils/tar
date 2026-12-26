@@ -13,9 +13,12 @@ use std::path::Component::{self, ParentDir, Prefix, RootDir};
 use std::path::{self, Path, PathBuf};
 use tar::{Builder, Header, HeaderMode};
 use uucore::error::UResult;
+use uucore::fs::FileInformation;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CreateOptions {
+    /// The file the archive is written to, which is left out of it
+    pub archive: Option<FileInformation>,
     pub allow_absolute: bool,
     pub verbose: bool,
     pub recursive: bool,
@@ -25,6 +28,7 @@ pub struct CreateOptions {
 impl Default for CreateOptions {
     fn default() -> Self {
         Self {
+            archive: None,
             allow_absolute: false,
             verbose: false,
             recursive: true,
@@ -59,6 +63,7 @@ pub fn create_archive(
         verbose,
         recursive,
         compression,
+        ..
     } = *options;
     let output = BufWriter::new(output);
     let mut status_output = BufWriter::new(status_output);
@@ -91,7 +96,7 @@ pub fn create_archive(
         };
 
         if verbose {
-            print_verbose_tree(&mut status_output, path, recursive)?;
+            print_verbose_tree(&mut status_output, path, options)?;
         }
 
         let normalized_name = get_normalized_path(path, allow_absolute)?;
@@ -99,11 +104,17 @@ pub fn create_archive(
         if metadata.is_dir() {
             if recursive {
                 // If it's a directory, recursively add all contents
-                append_tree(&mut builder, path, &normalized_name)
+                append_tree(&mut builder, path, &normalized_name, options)
             } else {
                 // --no-recursion: the directory entry only, named with a trailing
                 // slash like the top directory added by append_tree
-                append_entry(&mut builder, path, &normalized_name.join(""), &metadata)
+                append_entry(
+                    &mut builder,
+                    path,
+                    &normalized_name.join(""),
+                    &metadata,
+                    options,
+                )
             }
             .map_err(|e| {
                 with_io_context(e, |source| TarError::CannotAddDirectory {
@@ -113,12 +124,14 @@ pub fn create_archive(
             })?;
         } else {
             // For files and symlinks, add them directly
-            append_entry(&mut builder, path, &normalized_name, &metadata).map_err(|e| {
-                with_io_context(e, |source| TarError::CannotAddFile {
-                    path: path.to_path_buf(),
-                    source,
-                })
-            })?;
+            append_entry(&mut builder, path, &normalized_name, &metadata, options).map_err(
+                |e| {
+                    with_io_context(e, |source| TarError::CannotAddFile {
+                        path: path.to_path_buf(),
+                        source,
+                    })
+                },
+            )?;
         }
     }
 
@@ -141,6 +154,7 @@ fn append_tree<W: Write>(
     builder: &mut Builder<W>,
     src: &Path,
     name: &Path,
+    options: &CreateOptions,
 ) -> Result<(), TarError> {
     let mut stack = vec![src.to_path_buf()];
     while let Some(entry) = stack.pop() {
@@ -152,10 +166,10 @@ fn append_tree<W: Write>(
             }
             // `/` with the leading slash stripped has no name of its own.
             if entry_name != Path::new("") {
-                append_entry(builder, &entry, &entry_name, &metadata)?;
+                append_entry(builder, &entry, &entry_name, &metadata, options)?;
             }
         } else {
-            append_entry(builder, &entry, &entry_name, &metadata)?;
+            append_entry(builder, &entry, &entry_name, &metadata, options)?;
         }
     }
     Ok(())
@@ -167,7 +181,15 @@ fn append_entry<W: Write>(
     src: &Path,
     name: &Path,
     metadata: &Metadata,
+    options: &CreateOptions,
 ) -> Result<(), TarError> {
+    if is_archive(src, options) {
+        uucore::show_error!(
+            "{}: archive cannot contain itself; not dumped",
+            src.display()
+        );
+        return Ok(());
+    }
     let file_type = metadata.file_type();
     if file_type.is_file() {
         // Stat the opened file, so the size matches the data read.
@@ -245,25 +267,29 @@ fn with_io_context(err: TarError, context: impl FnOnce(io::Error) -> TarError) -
     }
 }
 
-fn print_verbose_tree(status_output: &mut impl Write, path: &Path, recursive: bool) -> UResult<()> {
-    let tree = if recursive {
+fn print_verbose_tree(
+    status_output: &mut impl Write,
+    path: &Path,
+    options: &CreateOptions,
+) -> UResult<()> {
+    let tree = if options.recursive {
         get_tree(path)?
     } else {
         vec![path.to_path_buf()]
     };
     let to_print = tree
         .iter()
+        .filter(|p| !is_archive(p, options))
         .map(|p| (is_real_dir(p), p.display().to_string()))
         .map(|(is_dir, path)| {
             if is_dir {
-                format!("{}{}", path, path::MAIN_SEPARATOR)
+                format!("{}{}\n", path, path::MAIN_SEPARATOR)
             } else {
-                path
+                format!("{path}\n")
             }
         })
-        .collect::<Vec<_>>()
-        .join("\n");
-    writeln!(status_output, "{to_print}").map_err(TarError::Io)?;
+        .collect::<String>();
+    write!(status_output, "{to_print}").map_err(TarError::Io)?;
     Ok(())
 }
 
@@ -288,6 +314,13 @@ fn get_normalized_path(path: &Path, allow_absolute: bool) -> Result<PathBuf, Tar
 /// is archived as a symlink.
 fn is_real_dir(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+/// Returns true for the archive that is being written.
+fn is_archive(path: &Path, options: &CreateOptions) -> bool {
+    options.archive.as_ref().is_some_and(|archive| {
+        FileInformation::from_path(path, false).is_ok_and(|file| file == *archive)
+    })
 }
 
 fn get_tree(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {

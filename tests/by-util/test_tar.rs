@@ -181,6 +181,31 @@ fn test_create_no_recursion() {
 }
 
 #[test]
+fn test_create_archives_entries_in_directory_order() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("dir");
+    for name in ["c", "a", "b"] {
+        at.write(&format!("dir/{name}"), name);
+    }
+
+    // Use the order of this filesystem, which need not be alphabetical.
+    let mut expected = String::from("dir/\n");
+    for entry in std::fs::read_dir(at.plus("dir")).unwrap() {
+        let name = entry.unwrap().file_name();
+        expected.push_str(&format!("dir/{}\n", name.to_str().unwrap()));
+    }
+
+    ucmd.args(&["-cvf", "archive.tar", "dir"])
+        .succeeds()
+        .stdout_is(expected.replace('/', path::MAIN_SEPARATOR_STR));
+    new_ucmd!()
+        .arg("-tf")
+        .arg(at.plus("archive.tar"))
+        .succeeds()
+        .stdout_is(expected);
+}
+
+#[test]
 fn test_create_files_from() {
     let (at, mut ucmd) = at_and_ucmd!();
     at.mkdir("dir");

@@ -14,6 +14,7 @@ use tar::Entry;
 pub mod create;
 pub mod extract;
 pub mod list;
+pub mod members;
 
 /// The warning GNU tar gives when it strips a leading prefix (`/`, `../`)
 /// from a member name.

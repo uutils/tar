@@ -5,7 +5,7 @@
 
 use crate::compression::ArchiveWriter;
 use crate::errors::{finish_after_previous_errors, report_recoverable, TarError};
-use crate::CompressionMode;
+use crate::{CompressionMode, DEFAULT_RECORD_SIZE};
 use std::collections::VecDeque;
 use std::fs::{self, Metadata};
 use std::io::{self, BufWriter, Write};
@@ -20,6 +20,8 @@ pub struct CreateOptions {
     pub verbose: bool,
     pub recursive: bool,
     pub compression: CompressionMode,
+    /// Size in bytes of the records the archive is padded to
+    pub record_size: u64,
 }
 
 impl Default for CreateOptions {
@@ -29,6 +31,7 @@ impl Default for CreateOptions {
             verbose: false,
             recursive: true,
             compression: CompressionMode::None,
+            record_size: DEFAULT_RECORD_SIZE,
         }
     }
 }
@@ -59,12 +62,13 @@ pub fn create_archive(
         verbose,
         recursive,
         compression,
+        record_size,
     } = *options;
     let output = BufWriter::new(output);
     let mut status_output = BufWriter::new(status_output);
 
     // Create Builder instance
-    let writer = ArchiveWriter::new(output, compression)?;
+    let writer = ArchiveWriter::new(output, compression)?.with_record_size(record_size);
     let mut builder = Builder::new(writer);
     builder.preserve_absolute(allow_absolute);
 

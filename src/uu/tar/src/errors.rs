@@ -56,6 +56,14 @@ pub enum TarError {
     #[error("Cannot add file '{path}': {source}")]
     CannotAddFile { path: PathBuf, source: io::Error },
 
+    /// A socket, which a tar archive cannot hold
+    #[error("{path}: socket can not be archived")]
+    CannotArchiveSocket { path: PathBuf },
+
+    /// A file that is not a regular file, directory, symlink, FIFO or device
+    #[error("{path} has unknown file type")]
+    UnknownFileType { path: PathBuf },
+
     /// Cannot extract an archive entry
     #[error("Cannot extract '{path}': {source}")]
     CannotExtract { path: PathBuf, source: io::Error },

@@ -986,9 +986,12 @@ fn test_extract_directory_replaces_symlink() {
         let mut header = TarRsHeader::new_gnu();
         header.set_mode(0o644);
         header.set_size(3);
-        builder
-            .append_data(&mut header, "lib/f", Cursor::new("new"))
-            .unwrap();
+        // `alias` leads to `lib`
+        for name in ["alias/f", "lib/f"] {
+            builder
+                .append_data(&mut header, name, Cursor::new("new"))
+                .unwrap();
+        }
         let tar_bytes = builder.into_inner().unwrap();
 
         let (at, mut ucmd) = at_and_ucmd!();
@@ -996,6 +999,7 @@ fn test_extract_directory_replaces_symlink() {
         at.mkdir_all(target);
         at.write(&format!("{target}/f"), "old");
         at.relative_symlink_dir(link, "out/lib");
+        at.relative_symlink_dir("lib", "out/alias");
         at.write_bytes("lib.tar", &tar_bytes);
 
         ucmd.args(&["-xf", "../lib.tar"])

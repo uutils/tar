@@ -63,7 +63,7 @@ pub fn extract_archive(
         if is_directory(&entry) {
             // GNU tar keeps a symlink that it can't remove, and may still write
             // the members below it through the symlink. Stop instead.
-            remove_symlink(&path).map_err(|e| TarError::CannotExtract {
+            replace_symlink(&path).map_err(|e| TarError::CannotExtract {
                 path: path.clone(),
                 source: e,
             })?;
@@ -123,9 +123,9 @@ fn is_directory<R: Read>(entry: &Entry<R>) -> bool {
             && entry.path_bytes().ends_with(b"/")
 }
 
-/// Like GNU tar, removes an existing symlink that has the name of a directory
+/// Like GNU tar, replaces an existing symlink that has the name of a directory
 /// member, or the members below it would be written through the symlink.
-fn remove_symlink(path: &Path) -> io::Result<()> {
+fn replace_symlink(path: &Path) -> io::Result<()> {
     // `link/.` is the directory that the symlink leads to
     if path.to_string_lossy().trim_end_matches('/').ends_with("/.") {
         return Ok(());
@@ -150,7 +150,9 @@ fn remove_symlink(path: &Path) -> io::Result<()> {
     }
 
     // On Windows only `remove_dir` removes a symlink to a directory
-    fs::remove_file(&dst).or_else(|e| fs::remove_dir(&dst).map_err(|_| e))
+    fs::remove_file(&dst).or_else(|e| fs::remove_dir(&dst).map_err(|_| e))?;
+    // The member itself may only be unpacked at the end
+    fs::create_dir(&dst)
 }
 
 /// Unpacks one entry into the current directory. Returns true when the entry

@@ -20,13 +20,30 @@ const MIN_OWNER_SIZE_WIDTH: usize = 19;
 /// List the contents of a tar archive, printing one entry per line.
 pub fn list_archive(
     input: impl Read,
+    archive_path: &Path,
+    verbose: bool,
+    compression: CompressionMode,
+) -> UResult<()> {
+    list_archive_to(
+        input,
+        archive_path,
+        io::stdout().lock(),
+        verbose,
+        compression,
+    )
+}
+
+/// List the contents of a tar archive into `output`, printing one entry per line.
+pub(crate) fn list_archive_to(
+    input: impl Read,
     _archive_path: &Path,
+    output: impl Write,
     verbose: bool,
     compression: CompressionMode,
 ) -> UResult<()> {
     let reader = open_archive_reader(input, compression)?;
     let mut archive = Archive::new(reader);
-    let mut out = BufWriter::new(io::stdout().lock());
+    let mut out = BufWriter::new(output);
     let c_locale = member_name_c_locale();
     // Width of the "owner/group size" column; it grows for a wider entry and
     // stays wide for the rest of the listing, as in GNU tar.

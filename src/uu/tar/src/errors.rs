@@ -36,6 +36,10 @@ pub enum TarError {
     #[error("{path}: Cannot open: No such file or directory")]
     FileNotFound { path: PathBuf },
 
+    /// Cannot open a file (for example `--index-file`)
+    #[error("{path}: Cannot open: {}", io_error_message(.source))]
+    CannotOpen { path: PathBuf, source: io::Error },
+
     /// A file operand to archive cannot be stat'ed (missing, permission denied, ...)
     #[error("{path}: Cannot stat: {}", io_error_message(.source))]
     CannotStat { path: PathBuf, source: io::Error },

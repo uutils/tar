@@ -2369,3 +2369,123 @@ fn test_create_file_modified_while_read_keeps_its_size() {
         "f: file changed as we read it",
     );
 }
+
+#[test]
+fn test_create_ignore_failed_read_missing_file() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("present.txt", "ok");
+
+    ucmd.args(&[
+        "-cvf",
+        "archive.tar",
+        "--ignore-failed-read",
+        "missing.txt",
+        "present.txt",
+    ])
+    .succeeds()
+    .stdout_is("present.txt\n")
+    .stderr_contains("missing.txt: Warning: Cannot stat: No such file or directory")
+    .stderr_does_not_contain("Exiting with failure status");
+
+    new_ucmd!()
+        .args(&["-tf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_only("present.txt\n");
+
+    // Only missing operands still produce a valid empty archive and exit 0.
+    new_ucmd!()
+        .args(&["-cf", "empty.tar", "--ignore-failed-read", "missing.txt"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is("")
+        .stderr_contains("missing.txt: Warning: Cannot stat: No such file or directory");
+
+    new_ucmd!()
+        .args(&["-tf", "empty.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_output();
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_ignore_failed_read_unreadable_file_and_dir() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipping: running as root");
+        return;
+    }
+
+    let (at, _ucmd) = at_and_ucmd!();
+    at.write("ok.txt", "ok");
+    at.write("secret.txt", "hidden");
+    at.set_mode("secret.txt", 0o000);
+    at.mkdir("locked");
+    at.write("locked/inside.txt", "hidden");
+    at.set_mode("locked", 0o000);
+    at.mkdir("sub");
+    at.write("sub/good.txt", "good");
+    at.write("sub/bad.txt", "bad");
+    at.set_mode("sub/bad.txt", 0o000);
+
+    // Without --ignore-failed-read: reports Cannot open, archives remaining files, exits 2.
+    new_ucmd!()
+        .args(&["-cvf", "fail.tar", "secret.txt", "locked", "ok.txt"])
+        .current_dir(at.as_string())
+        .fails()
+        .code_is(2)
+        .stdout_is("ok.txt\n")
+        .stderr_contains("secret.txt: Cannot open: Permission denied")
+        .stderr_contains("locked: Cannot open: Permission denied")
+        .stderr_contains("Exiting with failure status due to previous errors")
+        .stderr_does_not_contain("not recoverable");
+
+    new_ucmd!()
+        .args(&["-tf", "fail.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_only("ok.txt\n");
+
+    // With --ignore-failed-read: warns and exits 0 for files, dirs, nested entries, and --no-recursion.
+    new_ucmd!()
+        .args(&[
+            "-cvf",
+            "warn.tar",
+            "--ignore-failed-read",
+            "secret.txt",
+            "locked",
+            "sub",
+            "ok.txt",
+        ])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stderr_contains("secret.txt: Warning: Cannot open: Permission denied")
+        .stderr_contains("locked: Warning: Cannot open: Permission denied")
+        .stderr_contains("sub/bad.txt: Warning: Cannot open: Permission denied")
+        .stderr_does_not_contain("Exiting with failure status");
+
+    let listed = new_ucmd!()
+        .args(&["-tf", "warn.tar"])
+        .current_dir(at.as_string())
+        .succeeds();
+    let mut members: Vec<_> = listed.stdout_str().lines().collect();
+    members.sort_unstable();
+    assert_eq!(members, ["ok.txt", "sub/", "sub/good.txt"]);
+
+    new_ucmd!()
+        .args(&[
+            "-cf",
+            "norec.tar",
+            "--no-recursion",
+            "--ignore-failed-read",
+            "locked",
+        ])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stderr_contains("locked: Warning: Cannot open: Permission denied");
+
+    // Restore permissions so temp dir cleanup succeeds.
+    at.set_mode("secret.txt", 0o644);
+    at.set_mode("locked", 0o755);
+    at.set_mode("sub/bad.txt", 0o644);
+}

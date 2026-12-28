@@ -423,6 +423,79 @@ fn test_create_verbose_to_stdout_uses_stderr() {
 }
 
 #[test]
+fn test_add_file_preserves_operand_order() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    for name in ["first", "-dash", "from-list", "space name", "last"] {
+        at.touch(name);
+    }
+    at.write("list", "from-list\n");
+    ucmd.args(&[
+        "cf",
+        "archive.tar",
+        "first",
+        "--add-file=-dash",
+        "-T",
+        "list",
+        "--add-file",
+        "space name",
+        "last",
+    ])
+    .succeeds();
+
+    new_ucmd!()
+        .args(&["-tf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is("first\n-dash\nfrom-list\nspace name\nlast\n");
+}
+
+#[test]
+fn test_add_file_separate_dash_value_without_positional_operands() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.touch("-dash");
+    ucmd.args(&["-cf", "archive.tar", "--add-file", "-dash"])
+        .succeeds();
+    new_ucmd!()
+        .args(&["-tf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is("-dash\n");
+}
+
+#[test]
+fn test_add_file_missing_operand_and_missing_value() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.touch("present");
+    ucmd.args(&["-cf", "archive.tar", "--add-file=--notfile", "present"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("--notfile: Cannot stat: No such file or directory");
+    new_ucmd!()
+        .args(&["-tf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_is("present\n");
+    new_ucmd!()
+        .args(&["-cf", "archive.tar", "--add-file"])
+        .current_dir(at.as_string())
+        .fails()
+        .code_is(64)
+        .stderr_contains("a value is required for '--add-file <FILE>'");
+}
+
+#[test]
+fn test_add_file_rejected_without_create() {
+    // Member selection for list/extract is not yet implemented.
+    for flag in ["-tf", "-xf"] {
+        new_ucmd!()
+            .args(&[flag, "archive.tar", "--add-file=member"])
+            .fails()
+            .code_is(2)
+            .stderr_contains("cannot be used with");
+    }
+}
+
+#[test]
 fn test_create_empty_archive_fails() {
     new_ucmd!()
         .args(&["-cf", "archive.tar"])

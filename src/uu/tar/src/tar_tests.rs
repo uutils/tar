@@ -8,56 +8,7 @@ use std::ffi::OsString;
 use std::fs;
 use tempfile::tempdir;
 
-// --- is_posix_keystring ---
-
-#[test]
-fn test_keystring_create() {
-    assert!(is_posix_keystring("c"));
-    assert!(is_posix_keystring("cf"));
-    assert!(is_posix_keystring("cvf"));
-    assert!(is_posix_keystring("cv"));
-}
-
-#[test]
-fn test_keystring_extract() {
-    assert!(is_posix_keystring("x"));
-    assert!(is_posix_keystring("xf"));
-    assert!(is_posix_keystring("xvf"));
-}
-
-#[test]
-fn test_keystring_rejects_dash_prefix() {
-    assert!(!is_posix_keystring("-c"));
-    assert!(!is_posix_keystring("-cf"));
-    assert!(!is_posix_keystring("-xvf"));
-}
-
-#[test]
-fn test_keystring_rejects_no_function_letter() {
-    // modifier-only strings are not valid keystrings
-    assert!(!is_posix_keystring("f"));
-    assert!(!is_posix_keystring("vf"));
-    assert!(!is_posix_keystring("v"));
-}
-
-#[test]
-fn test_keystring_rejects_invalid_chars() {
-    assert!(!is_posix_keystring("c1")); // digits not allowed
-    assert!(!is_posix_keystring("archive.tar")); // typical filename
-}
-
-#[test]
-fn test_keystring_accepts_gzip_modifier() {
-    assert!(is_posix_keystring("czf"));
-    assert!(is_posix_keystring("zcf"));
-}
-
-#[test]
-fn test_keystring_rejects_empty() {
-    assert!(!is_posix_keystring(""));
-}
-
-// --- expand_posix_keystring ---
+// --- expand_old_options ---
 
 fn osvec(v: &[&str]) -> Vec<std::ffi::OsString> {
     v.iter().map(std::ffi::OsString::from).collect()
@@ -67,58 +18,131 @@ fn osvec(v: &[&str]) -> Vec<std::ffi::OsString> {
 fn test_expand_cf() {
     let input = osvec(&["tar", "cf", "archive.tar", "file.txt"]);
     let expected = osvec(&["tar", "-c", "-f", "archive.tar", "file.txt"]);
-    assert_eq!(expand_posix_keystring(input), expected);
+    assert_eq!(expand_old_options(input).unwrap(), expected);
 }
 
 #[test]
 fn test_expand_cvf() {
     let input = osvec(&["tar", "cvf", "archive.tar", "file.txt"]);
     let expected = osvec(&["tar", "-c", "-v", "-f", "archive.tar", "file.txt"]);
-    assert_eq!(expand_posix_keystring(input), expected);
+    assert_eq!(expand_old_options(input).unwrap(), expected);
 }
 
 #[test]
 fn test_expand_xf() {
     let input = osvec(&["tar", "xf", "archive.tar"]);
     let expected = osvec(&["tar", "-x", "-f", "archive.tar"]);
-    assert_eq!(expand_posix_keystring(input), expected);
+    assert_eq!(expand_old_options(input).unwrap(), expected);
 }
 
 #[test]
 fn test_expand_xvf() {
     let input = osvec(&["tar", "xvf", "archive.tar"]);
     let expected = osvec(&["tar", "-x", "-v", "-f", "archive.tar"]);
-    assert_eq!(expand_posix_keystring(input), expected);
+    assert_eq!(expand_old_options(input).unwrap(), expected);
 }
 
 #[test]
-fn test_expand_preserves_dash_prefix_args() {
-    // When args already use '-' prefixes, no expansion should occur
-    let input = osvec(&["tar", "-cvf", "archive.tar", "file.txt"]);
-    assert_eq!(expand_posix_keystring(input.clone()), input);
+fn test_expand_preserves_dash_prefix_and_empty_args() {
+    for args in [
+        &["tar"][..],
+        &["tar", ""],
+        &["tar", "-cvf", "archive.tar", "file.txt"],
+        &["tar", "--", "cf", "archive.tar", "file.txt"],
+    ] {
+        let input = osvec(args);
+        assert_eq!(expand_old_options(input.clone()).unwrap(), input);
+    }
 }
 
 #[test]
 fn test_expand_f_before_files() {
-    // 'f' consumes only the archive name; remaining args are files
     let input = osvec(&["tar", "cf", "archive.tar", "a.txt", "b.txt"]);
     let expected = osvec(&["tar", "-c", "-f", "archive.tar", "a.txt", "b.txt"]);
-    assert_eq!(expand_posix_keystring(input), expected);
+    assert_eq!(expand_old_options(input).unwrap(), expected);
 }
 
 #[test]
 fn test_expand_function_letter_only() {
-    // No 'f' modifier: no archive consumed from file operands
     let input = osvec(&["tar", "c", "file.txt"]);
     let expected = osvec(&["tar", "-c", "file.txt"]);
-    assert_eq!(expand_posix_keystring(input), expected);
+    assert_eq!(expand_old_options(input).unwrap(), expected);
 }
 
 #[test]
 fn test_expand_cbf() {
     let input = osvec(&["tar", "cbf", "20", "archive.tar", "file.txt"]);
     let expected = osvec(&["tar", "-c", "-b", "20", "-f", "archive.tar", "file.txt"]);
-    assert_eq!(expand_posix_keystring(input), expected);
+    assert_eq!(expand_old_options(input).unwrap(), expected);
+}
+
+#[test]
+fn test_expand_cfvt_and_cftv_and_ctf() {
+    assert_eq!(
+        expand_old_options(osvec(&["tar", "cfvT", "archive.tar", "list"])).unwrap(),
+        osvec(&["tar", "-c", "-f", "archive.tar", "-v", "-T", "list"])
+    );
+    assert_eq!(
+        expand_old_options(osvec(&["tar", "cfTv", "archive.tar", "list"])).unwrap(),
+        osvec(&["tar", "-c", "-f", "archive.tar", "-T", "list", "-v"])
+    );
+    assert_eq!(
+        expand_old_options(osvec(&["tar", "cTf", "list", "archive.tar"])).unwrap(),
+        osvec(&["tar", "-c", "-T", "list", "-f", "archive.tar"])
+    );
+}
+
+#[test]
+fn test_expand_gnu_short_options_with_and_without_args() {
+    assert_eq!(
+        expand_old_options(osvec(&["tar", "cfvP", "archive.tar", "/abs"])).unwrap(),
+        osvec(&["tar", "-c", "-f", "archive.tar", "-v", "-P", "/abs"])
+    );
+    assert_eq!(
+        expand_old_options(osvec(&["tar", "cfghpW", "archive.tar", "snap", "f"])).unwrap(),
+        osvec(&[
+            "tar",
+            "-c",
+            "-f",
+            "archive.tar",
+            "-g",
+            "snap",
+            "-h",
+            "-p",
+            "-W",
+            "f"
+        ])
+    );
+    assert_eq!(
+        expand_old_options(osvec(&["tar", "cfV", "archive.tar", "label", "f"])).unwrap(),
+        osvec(&["tar", "-c", "-f", "archive.tar", "-V", "label", "f"])
+    );
+}
+
+#[test]
+fn test_expand_dash_inside_key_and_hyphen_operand() {
+    assert_eq!(
+        expand_old_options(osvec(&["tar", "cf-", "archive.tar", "-file"])).unwrap(),
+        osvec(&["tar", "-c", "-f", "archive.tar", "--", "-file"])
+    );
+    assert_eq!(
+        expand_old_options(osvec(&["tar", "cf", "--verbose", "file.txt"])).unwrap(),
+        osvec(&["tar", "-c", "-f--verbose", "file.txt"])
+    );
+    assert_eq!(
+        expand_old_options(osvec(&["tar", "cf", "-", "file.txt"])).unwrap(),
+        osvec(&["tar", "-c", "-f", "-", "file.txt"])
+    );
+}
+
+#[test]
+fn test_expand_missing_operand_errors() {
+    assert_eq!(expand_old_options(osvec(&["tar", "cf"])), Err('f'));
+    assert_eq!(
+        expand_old_options(osvec(&["tar", "cfvT", "archive.tar"])),
+        Err('T')
+    );
+    assert_eq!(expand_old_options(osvec(&["tar", "cbf"])), Err('b'));
 }
 
 #[test]

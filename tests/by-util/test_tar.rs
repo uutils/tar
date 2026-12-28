@@ -2369,3 +2369,77 @@ fn test_create_file_modified_while_read_keeps_its_size() {
         "f: file changed as we read it",
     );
 }
+
+#[test]
+fn test_short_archive_reports_not_a_tar_archive() {
+    let (at, _ucmd) = at_and_ucmd!();
+    let expected_err = format!(
+        "tarapp{EXE_SUFFIX}: This does not look like a tar archive\n\
+         tarapp{EXE_SUFFIX}: Exiting with failure status due to previous errors\n"
+    );
+
+    let cases: &[(&str, Vec<u8>)] = &[
+        ("empty.tar", Vec::new()),
+        ("one.tar", vec![b'a']),
+        ("zeros511.tar", vec![0; TAR_BLOCK_SIZE - 1]),
+        ("short511.tar", vec![b'x'; TAR_BLOCK_SIZE - 1]),
+    ];
+
+    for (name, bytes) in cases {
+        at.write_bytes(name, bytes);
+        for op in ["-tf", "-tvf", "-xf", "-xvf"] {
+            new_ucmd!()
+                .args(&[op, name])
+                .current_dir(at.as_string())
+                .fails()
+                .code_is(2)
+                .stdout_is("")
+                .stderr_is(&expected_err);
+        }
+        for op in ["-tf", "-xf"] {
+            new_ucmd!()
+                .args(&[op, "-"])
+                .current_dir(at.as_string())
+                .pipe_in(bytes.clone())
+                .fails()
+                .code_is(2)
+                .stdout_is("")
+                .stderr_is(&expected_err);
+        }
+    }
+}
+
+#[test]
+fn test_single_block_archive_succeeds() {
+    let (at, _ucmd) = at_and_ucmd!();
+
+    at.write_bytes("zeros512.tar", &vec![0; TAR_BLOCK_SIZE]);
+    for op in ["-tf", "-xf"] {
+        new_ucmd!()
+            .args(&[op, "zeros512.tar"])
+            .current_dir(at.as_string())
+            .succeeds()
+            .no_output();
+    }
+
+    let mut header = TarRsHeader::new_gnu();
+    header.set_path("empty.txt").unwrap();
+    header.set_mode(0o644);
+    header.set_size(0);
+    header.set_cksum();
+    at.write_bytes("header512.tar", header.as_bytes());
+
+    new_ucmd!()
+        .args(&["-tf", "header512.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_only("empty.txt\n");
+
+    new_ucmd!()
+        .args(&["-xf", "header512.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_output();
+    assert!(at.file_exists("empty.txt"));
+    assert_eq!(at.read("empty.txt"), "");
+}

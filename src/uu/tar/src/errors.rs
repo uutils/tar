@@ -92,6 +92,10 @@ pub enum TarError {
     #[error("{path}: Member name contains '..'")]
     MemberNameContainsDotDot { path: PathBuf },
 
+    /// The archive is shorter than a single 512-byte tar block
+    #[error("This does not look like a tar archive")]
+    NotATarArchive,
+
     /// Errors that were reported earlier and recovered from
     #[error("Exiting with failure status due to previous errors")]
     PreviousErrors,

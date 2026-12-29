@@ -9,11 +9,13 @@ use crate::errors::{
 };
 use crate::CompressionMode;
 use std::collections::VecDeque;
+#[cfg(unix)]
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Component::{self, ParentDir, Prefix, RootDir};
 use std::path::{self, Path, PathBuf};
-use tar::{Builder, Header, HeaderMode};
+use tar::{Builder, EntryType, Header, HeaderMode};
 use uucore::error::UResult;
 
 #[derive(Clone, Debug)]
@@ -21,6 +23,7 @@ pub struct CreateOptions {
     pub allow_absolute: bool,
     pub verbose: bool,
     pub recursive: bool,
+    pub check_links: bool,
     pub compression: CompressionMode,
 }
 
@@ -30,6 +33,7 @@ impl Default for CreateOptions {
             allow_absolute: false,
             verbose: false,
             recursive: true,
+            check_links: false,
             compression: CompressionMode::None,
         }
     }
@@ -60,6 +64,7 @@ pub fn create_archive(
         allow_absolute,
         verbose,
         recursive,
+        check_links,
         compression,
     } = *options;
     let output = BufWriter::new(output);
@@ -69,6 +74,8 @@ pub fn create_archive(
     let writer = ArchiveWriter::new(output, compression)?;
     let mut builder = Builder::new(writer);
     builder.preserve_absolute(allow_absolute);
+
+    let mut hard_links = HardLinkTracker::new();
 
     // Set when an operand could not be archived but the rest were, so that tar
     // ends with "Exiting with failure status due to previous errors" like GNU tar.
@@ -97,16 +104,29 @@ pub fn create_archive(
             status_output.flush().map_err(TarError::Io)?;
         }
 
-        let normalized_name = get_normalized_path(path, allow_absolute)?;
+        let (normalized_name, removed_prefix) = get_normalized_path(path, allow_absolute)?;
 
         if metadata.is_dir() {
             if recursive {
                 // If it's a directory, recursively add all contents
-                append_tree(&mut builder, path, &normalized_name)
+                append_tree(
+                    &mut builder,
+                    path,
+                    &normalized_name,
+                    removed_prefix.as_deref(),
+                    &mut hard_links,
+                )
             } else {
                 // --no-recursion: the directory entry only, named with a trailing
                 // slash like the top directory added by append_tree
-                append_entry(&mut builder, path, &normalized_name.join(""), &metadata)
+                append_entry(
+                    &mut builder,
+                    path,
+                    &normalized_name.join(""),
+                    &metadata,
+                    removed_prefix.as_deref(),
+                    &mut hard_links,
+                )
             }
             .map_err(|e| {
                 with_io_context(e, |source| TarError::CannotAddDirectory {
@@ -116,7 +136,15 @@ pub fn create_archive(
             })?;
         } else {
             // For files and symlinks, add them directly
-            append_entry(&mut builder, path, &normalized_name, &metadata).map_err(|e| {
+            append_entry(
+                &mut builder,
+                path,
+                &normalized_name,
+                &metadata,
+                removed_prefix.as_deref(),
+                &mut hard_links,
+            )
+            .map_err(|e| {
                 with_io_context(e, |source| TarError::CannotAddFile {
                     path: path.to_path_buf(),
                     source,
@@ -131,6 +159,13 @@ pub fn create_archive(
         .map_err(|e| TarError::TarOperationError(format!("Failed to finalize archive: {e}")))?;
     writer.finish()?;
 
+    status_output.flush().map_err(TarError::Io)?;
+    if check_links {
+        for path in hard_links.missing_links() {
+            report_recoverable(&TarError::MissingLinks { path })?;
+        }
+    }
+
     if missing_operand {
         return finish_after_previous_errors();
     }
@@ -143,6 +178,8 @@ fn append_tree<W: Write>(
     builder: &mut Builder<W>,
     src: &Path,
     name: &Path,
+    removed_prefix: Option<&str>,
+    hard_links: &mut HardLinkTracker,
 ) -> Result<(), TarError> {
     let mut stack = vec![src.to_path_buf()];
     while let Some(entry) = stack.pop() {
@@ -154,10 +191,24 @@ fn append_tree<W: Write>(
             }
             // `/` with the leading slash stripped has no name of its own.
             if entry_name != Path::new("") {
-                append_entry(builder, &entry, &entry_name, &metadata)?;
+                append_entry(
+                    builder,
+                    &entry,
+                    &entry_name,
+                    &metadata,
+                    removed_prefix,
+                    hard_links,
+                )?;
             }
         } else {
-            append_entry(builder, &entry, &entry_name, &metadata)?;
+            append_entry(
+                builder,
+                &entry,
+                &entry_name,
+                &metadata,
+                removed_prefix,
+                hard_links,
+            )?;
         }
     }
     Ok(())
@@ -169,8 +220,19 @@ fn append_entry<W: Write>(
     src: &Path,
     name: &Path,
     metadata: &Metadata,
+    removed_prefix: Option<&str>,
+    hard_links: &mut HardLinkTracker,
 ) -> Result<(), TarError> {
     let file_type = metadata.file_type();
+    if file_type.is_file() || file_type.is_symlink() {
+        if let Some(target) = hard_links.record_or_link(metadata, name, removed_prefix)? {
+            let mut header = entry_header(metadata)?;
+            header.set_entry_type(EntryType::Link);
+            header.set_size(0);
+            builder.append_link(&mut header, name, &target)?;
+            return Ok(());
+        }
+    }
     if file_type.is_file() {
         return append_file(builder, src, name);
     }
@@ -183,6 +245,99 @@ fn append_entry<W: Write>(
         append_special(builder, header, src, name, metadata)?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+struct HardLinkEntry {
+    name: PathBuf,
+    remaining: u64,
+}
+
+#[cfg(unix)]
+struct HardLinkTracker {
+    entries: HashMap<(u64, u64), HardLinkEntry>,
+    order: Vec<(u64, u64)>,
+    warned_prefixes: HashSet<String>,
+}
+
+#[cfg(unix)]
+impl HardLinkTracker {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: Vec::new(),
+            warned_prefixes: HashSet::new(),
+        }
+    }
+
+    fn record_or_link(
+        &mut self,
+        metadata: &Metadata,
+        name: &Path,
+        removed_prefix: Option<&str>,
+    ) -> Result<Option<PathBuf>, TarError> {
+        use std::os::unix::fs::MetadataExt;
+
+        let nlink = metadata.nlink();
+        if nlink <= 1 {
+            return Ok(None);
+        }
+
+        if let Some(prefix) = removed_prefix {
+            if self.warned_prefixes.insert(prefix.to_owned()) {
+                super::warn_removed_link_prefix(prefix)?;
+            }
+        }
+
+        let key = (metadata.dev(), metadata.ino());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.remaining = entry.remaining.saturating_sub(1);
+            return Ok(Some(entry.name.clone()));
+        }
+
+        self.entries.insert(
+            key,
+            HardLinkEntry {
+                name: name.to_path_buf(),
+                remaining: nlink - 1,
+            },
+        );
+        self.order.push(key);
+        Ok(None)
+    }
+
+    fn missing_links(&self) -> Vec<PathBuf> {
+        self.order
+            .iter()
+            .filter_map(|key| {
+                let entry = self.entries.get(key)?;
+                (entry.remaining > 0).then(|| entry.name.clone())
+            })
+            .collect()
+    }
+}
+
+#[cfg(not(unix))]
+struct HardLinkTracker;
+
+#[cfg(not(unix))]
+impl HardLinkTracker {
+    fn new() -> Self {
+        Self
+    }
+
+    fn record_or_link(
+        &mut self,
+        _metadata: &Metadata,
+        _name: &Path,
+        _removed_prefix: Option<&str>,
+    ) -> Result<Option<PathBuf>, TarError> {
+        Ok(None)
+    }
+
+    fn missing_links(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 /// Adds a regular file, cut or padded to the size in its header if it changes.
@@ -295,20 +450,27 @@ fn print_verbose_tree(status_output: &mut impl Write, path: &Path, recursive: bo
     Ok(())
 }
 
-fn get_normalized_path(path: &Path, allow_absolute: bool) -> Result<PathBuf, TarError> {
+fn get_normalized_path(
+    path: &Path,
+    allow_absolute: bool,
+) -> Result<(PathBuf, Option<String>), TarError> {
     if let Some(normalized) = normalize_path(path, allow_absolute) {
         let original_components: Vec<Component> = path.components().collect();
         let normalized_components: Vec<Component> = normalized.components().collect();
-        if original_components.len() > normalized_components.len() {
+        let removed = if original_components.len() > normalized_components.len() {
             let removed: PathBuf = original_components
                 [..original_components.len() - normalized_components.len()]
                 .iter()
                 .collect();
-            super::warn_removed_prefix(removed.display())?;
-        }
-        Ok(normalized)
+            let prefix = removed.display().to_string();
+            super::warn_removed_prefix(&prefix)?;
+            Some(prefix)
+        } else {
+            None
+        };
+        Ok((normalized, removed))
     } else {
-        Ok(path.to_path_buf())
+        Ok((path.to_path_buf(), None))
     }
 }
 

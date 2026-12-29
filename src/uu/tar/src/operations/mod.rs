@@ -24,6 +24,16 @@ pub(crate) fn warn_removed_prefix(prefix: impl Display) -> io::Result<()> {
     )
 }
 
+/// The warning GNU tar gives when it strips a leading prefix (`/`, `../`)
+/// from a hard-link target.
+#[cfg(unix)]
+pub(crate) fn warn_removed_link_prefix(prefix: impl Display) -> io::Result<()> {
+    writeln!(
+        io::stderr(),
+        "tar: Removing leading `{prefix}' from hard link targets"
+    )
+}
+
 /// Whether the member is a directory in an incremental backup of GNU tar (`-g`).
 /// tar-rs doesn't know their type `D`. It makes a directory only if the name ends
 /// with a slash and the header isn't ustar, which is what GNU tar always writes.

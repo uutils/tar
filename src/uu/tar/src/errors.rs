@@ -92,6 +92,10 @@ pub enum TarError {
     #[error("{path}: Member name contains '..'")]
     MemberNameContainsDotDot { path: PathBuf },
 
+    /// Not all hard links to a dumped file were archived (`-l`/`--check-links`)
+    #[error("Missing links to '{path}'.")]
+    MissingLinks { path: PathBuf },
+
     /// Errors that were reported earlier and recovered from
     #[error("Exiting with failure status due to previous errors")]
     PreviousErrors,

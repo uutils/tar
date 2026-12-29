@@ -38,7 +38,7 @@ fn is_posix_keystring(s: &str) -> bool {
     let valid_chars = "cxturvwfblmoz";
     // function letters: c=create, x=extract, t=list, u=update, r=append
     // modifier letters: v=verbose, w=interactive, f=file, b=blocking-factor,
-    //                   l=one-file-system, m=modification-time, o=no-same-owner,
+    //                   l=check-links, m=modification-time, o=no-same-owner,
     //                   z=gzip
     s.chars().all(|c| valid_chars.contains(c)) && s.chars().any(|c| "cxtur".contains(c))
 }
@@ -176,6 +176,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let verbose = matches.get_flag("verbose");
     let allow_absolute = matches.get_flag("absolute-names");
     let recursive = !matches.get_flag("no-recursion");
+    let check_links = matches.get_flag("check-links");
     let explicit_compression = if matches.get_flag("gzip") {
         Some(CompressionMode::Gzip)
     } else if matches.get_flag("zstd") {
@@ -221,6 +222,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             allow_absolute,
             verbose,
             recursive,
+            check_links,
             compression: explicit_compression.unwrap_or(CompressionMode::None),
         };
         let output_is_stdout = archive_path == Path::new("-");
@@ -344,6 +346,8 @@ pub fn uu_app() -> Command {
             arg!(--zstd "Filter through zstd").conflicts_with("gzip"),
             // Common options
             arg!(-v --verbose "Verbosely list files processed"),
+            arg!(-l --"check-links" "Print a message if not all links are dumped")
+                .overrides_with("check-links"),
             arg!(--"no-recursion" "Avoid descending automatically in directories"),
             // Member selection for -x/-t is not supported yet, so refuse it there.
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")

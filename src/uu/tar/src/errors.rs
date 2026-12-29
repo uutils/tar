@@ -76,6 +76,30 @@ pub enum TarError {
     #[error("Cannot extract '{path}': {source}")]
     CannotExtract { path: PathBuf, source: io::Error },
 
+    /// Cannot create a directory while extracting
+    #[error("{path}: Cannot mkdir: {reason}")]
+    CannotMkdir { path: PathBuf, reason: String },
+
+    /// Cannot open a file while extracting
+    #[error("{path}: Cannot open: {reason}")]
+    CannotOpen { path: PathBuf, reason: String },
+
+    /// Cannot create a symlink while extracting
+    #[error("{path}: Cannot create symlink to '{target}': {reason}")]
+    CannotCreateSymlink {
+        path: PathBuf,
+        target: PathBuf,
+        reason: String,
+    },
+
+    /// Cannot create a hard link while extracting
+    #[error("{path}: Cannot hard link to '{target}': {reason}")]
+    CannotCreateHardLink {
+        path: PathBuf,
+        target: PathBuf,
+        reason: String,
+    },
+
     /// General tar operation error
     #[error("{0}")]
     TarOperationError(String),
@@ -112,12 +136,15 @@ impl TarError {
     }
 }
 
-/// The message for an I/O error, without the "(os error N)" suffix. A missing
-/// file reads "No such file or directory" on every platform, like GNU tar
-/// (Windows would otherwise say "The system cannot find the file specified").
-fn io_error_message(err: &io::Error) -> String {
+/// The message for an I/O error, without the "(os error N)" suffix. Common
+/// kinds use POSIX/GNU wording on every platform (Windows would otherwise say
+/// e.g. "The system cannot find the file specified").
+pub(crate) fn io_error_message(err: &io::Error) -> String {
     match err.kind() {
         io::ErrorKind::NotFound => "No such file or directory".to_string(),
+        io::ErrorKind::AlreadyExists => "File exists".to_string(),
+        io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
+        io::ErrorKind::NotADirectory => "Not a directory".to_string(),
         _ => strip_errno(err),
     }
 }

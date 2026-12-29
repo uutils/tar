@@ -194,7 +194,7 @@ fn trim_trailing_separators(path: &Path) -> PathBuf {
 fn trim_trailing_separators(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     let trimmed = if text.len() > 1 {
-        text.trim_end_matches(|c| c == '/' || c == '\\')
+        text.trim_end_matches(['/', '\\'])
     } else {
         text.as_ref()
     };

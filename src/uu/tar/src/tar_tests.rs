@@ -162,3 +162,114 @@ fn test_uumain_dispatches_zstd_create_list_extract() {
         "hello"
     );
 }
+
+// --- split_tar_options ---
+
+#[test]
+fn test_split_tar_options_whitespace_and_empty() {
+    assert_eq!(
+        split_tar_options(OsStr::new("")).unwrap(),
+        Vec::<OsString>::new()
+    );
+    assert_eq!(
+        split_tar_options(OsStr::new("   \t\n  ")).unwrap(),
+        Vec::<OsString>::new()
+    );
+    assert_eq!(
+        split_tar_options(OsStr::new("  -v \t -f\nout.tar  ")).unwrap(),
+        osvec(&["-v", "-f", "out.tar"])
+    );
+    // Only space, tab, and newline are delimiters (CR is kept inside the token).
+    assert_eq!(
+        split_tar_options(OsStr::new("-f\ra.tar")).unwrap(),
+        osvec(&["-f\ra.tar"])
+    );
+}
+
+#[test]
+fn test_split_tar_options_quotes_and_escapes() {
+    assert_eq!(
+        split_tar_options(OsStr::new(r#"-f a\ b.tar"#)).unwrap(),
+        osvec(&["-f", "a b.tar"])
+    );
+    assert_eq!(
+        split_tar_options(OsStr::new(r#"-f 'single name\n\\'"#)).unwrap(),
+        osvec(&["-f", r#"single name\n\\"#])
+    );
+    assert_eq!(
+        split_tar_options(OsStr::new(r#"-f "double name\t\"\\""#)).unwrap(),
+        osvec(&["-f", "double name\t\"\\"])
+    );
+    assert_eq!(
+        split_tar_options(OsStr::new(r#"-f "" -v ''"#)).unwrap(),
+        osvec(&["-f", "", "-v", ""])
+    );
+    assert_eq!(
+        split_tar_options(OsStr::new(r#"-f \x41\102\0101\x\y\a\b\f\r\v"#)).unwrap(),
+        osvec(&["-f", "AB\x081\\xy\x07\x08\x0c\r\x0b"])
+    );
+    assert_eq!(
+        split_tar_options(OsStr::new(r#"-f trail\"#)).unwrap(),
+        osvec(&["-f", "trail"])
+    );
+    assert_eq!(
+        split_tar_options(OsStr::new(r#"--file="foo bar.tar""#)).unwrap(),
+        osvec(&["--file=foo bar.tar"])
+    );
+}
+
+#[test]
+fn test_split_tar_options_unclosed_quote_errors() {
+    for raw in [r#"-f "unclosed"#, "-f 'unclosed", r#"-f "escaped\""#] {
+        let err = split_tar_options(OsStr::new(raw)).unwrap_err();
+        assert!(
+            err.to_string().contains("missing closing quote"),
+            "unexpected error for {raw:?}: {err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_split_tar_options_preserves_non_utf8_bytes() {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let raw = OsStr::from_bytes(b"-f \xff\xfe.tar");
+    let tokens = split_tar_options(raw).unwrap();
+    assert_eq!(
+        tokens,
+        vec![
+            OsString::from("-f"),
+            OsString::from_vec(b"\xff\xfe.tar".to_vec())
+        ]
+    );
+}
+
+#[test]
+fn test_parse_tar_options_rejects_non_option_args() {
+    for raw in [
+        "a.txt",
+        "cvf out.tar",
+        "-- a.txt",
+        "-T list.txt",
+        "--files-from=list.txt",
+    ] {
+        let err = parse_tar_options(OsStr::new("tar"), OsStr::new(raw))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err,
+                ParseError::Usage { code: 2, ref msg }
+                    if msg.contains("non-option arguments in TAR_OPTIONS")
+            ),
+            "unexpected error for {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn test_parse_tar_options_allows_bare_double_dash() {
+    let parsed = parse_tar_options(OsStr::new("tar"), OsStr::new("--")).unwrap();
+    assert!(matches!(parsed, ParsedTarOptions::Matches(_)));
+}

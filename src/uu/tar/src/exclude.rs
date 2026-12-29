@@ -107,7 +107,11 @@ fn match_set(mut set: &[char], c: char) -> Option<(bool, &[char])> {
             [']', after @ ..] if !is_first => return Some((found != negated, after)),
             ['[', ':', class @ ..] => {
                 let end = class.windows(2).position(|w| w == [':', ']'])?;
-                found |= is_in_class(c, &class[..end])?;
+                let Some(in_class) = is_in_class(c, &class[..end]) else {
+                    // An unknown class matches nothing, not even with `!`.
+                    return Some((false, set));
+                };
+                found |= in_class;
                 set = &class[end + 2..];
             }
             _ => {
@@ -207,6 +211,44 @@ mod tests {
             ("\\*", "a"),
         ] {
             assert!(!excluded(pattern, name), "{pattern} {name}");
+        }
+    }
+
+    #[test]
+    fn test_character_classes() {
+        for (class, inside, outside) in [
+            ("alnum", "aZ5é", "-_ "),
+            ("alpha", "aZé", "5- "),
+            ("blank", " \t", "\na"),
+            ("cntrl", "\n\u{7f}", " a"),
+            ("digit", "09", "a-"),
+            ("graph", "a5!é", " \n"),
+            ("lower", "azé", "A5"),
+            ("print", "a5! ", "\n\u{7f}"),
+            ("punct", "!-_~", "a5 "),
+            ("space", " \t\n", "a_"),
+            ("upper", "AZÉ", "a5"),
+            ("xdigit", "09afAF", "gG-"),
+        ] {
+            let pattern = format!("x[[:{class}:]]");
+            for (chars, expected) in [(inside, true), (outside, false)] {
+                for c in chars.chars() {
+                    assert_eq!(
+                        excluded(&pattern, &format!("x{c}")),
+                        expected,
+                        "{class} {c:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_unknown_character_class() {
+        for pattern in ["[[:word:]]", "[![:word:]]", "[[:word:]w]", "*[[:word:]]"] {
+            for name in ["w", ":", "[w]", "[[:word:]]"] {
+                assert!(!excluded(pattern, name), "{pattern} {name}");
+            }
         }
     }
 

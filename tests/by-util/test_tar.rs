@@ -361,15 +361,58 @@ fn test_create_exclude() {
 }
 
 #[test]
-fn test_create_exclude_after_a_file() {
+fn test_create_exclude_before_files_from() {
     let (at, mut ucmd) = at_and_ucmd!();
-    at.touch("a.txt");
+    at.touch("a.c");
+    at.touch("a.o");
+    at.write("list", "a.c\na.o\n");
 
-    ucmd.args(&["-cf", "archive.tar", "a.txt", "--exclude=*.o"])
-        .fails()
-        .code_is(2)
-        .stderr_contains("--exclude has to come before the files");
-    assert!(!at.file_exists("archive.tar"));
+    ucmd.args(&["-cvf", "archive.tar", "--exclude=*.o", "-T", "list"])
+        .succeeds()
+        .stdout_only("a.c\n");
+}
+
+#[test]
+fn test_create_exclude_after_a_file() {
+    let (at, _ucmd) = at_and_ucmd!();
+    at.touch("a.txt");
+    at.write("list", "a.txt\n");
+
+    for files in [&["a.txt"][..], &["-T", "list"]] {
+        new_ucmd!()
+            .args(&["-cf", "archive.tar"])
+            .args(files)
+            .arg("--exclude=*.o")
+            .current_dir(at.as_string())
+            .fails()
+            .code_is(2)
+            .stderr_contains("--exclude has to come before the files");
+        assert!(!at.file_exists("archive.tar"));
+    }
+}
+
+#[test]
+fn test_exclude_rejected_with_unsupported_options() {
+    // Not supported yet, so --exclude is refused instead of being ignored.
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a.txt", "a");
+    ucmd.args(&["-cf", "archive.tar", "a.txt"]).succeeds();
+
+    for (options, long) in [
+        (&["-xf"][..], "--extract"),
+        (&["-tf"], "--list"),
+        (&["--no-recursion", "-cf"], "--no-recursion"),
+    ] {
+        new_ucmd!()
+            .args(options)
+            .args(&["archive.tar", "--exclude=*.o", "a.txt"])
+            .current_dir(at.as_string())
+            .fails()
+            .code_is(2)
+            .stderr_contains(format!(
+                "the argument '{long}' cannot be used with '--exclude <PATTERN>'"
+            ));
+    }
 }
 
 #[test]

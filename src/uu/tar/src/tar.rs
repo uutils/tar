@@ -35,11 +35,11 @@ fn is_posix_keystring(s: &str) -> bool {
     if s.is_empty() || s.starts_with('-') {
         return false;
     }
-    let valid_chars = "cxturvwfblmoz";
+    let valid_chars = "cxturvwfblmozh";
     // function letters: c=create, x=extract, t=list, u=update, r=append
     // modifier letters: v=verbose, w=interactive, f=file, b=blocking-factor,
     //                   l=one-file-system, m=modification-time, o=no-same-owner,
-    //                   z=gzip
+    //                   z=gzip, h=dereference
     s.chars().all(|c| valid_chars.contains(c)) && s.chars().any(|c| "cxtur".contains(c))
 }
 
@@ -176,6 +176,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let verbose = matches.get_flag("verbose");
     let allow_absolute = matches.get_flag("absolute-names");
     let recursive = !matches.get_flag("no-recursion");
+    let dereference = matches.get_flag("dereference");
     let explicit_compression = if matches.get_flag("gzip") {
         Some(CompressionMode::Gzip)
     } else if matches.get_flag("zstd") {
@@ -221,6 +222,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             allow_absolute,
             verbose,
             recursive,
+            dereference,
             compression: explicit_compression.unwrap_or(CompressionMode::None),
         };
         let output_is_stdout = archive_path == Path::new("-");
@@ -350,7 +352,8 @@ pub fn uu_app() -> Command {
                 .conflicts_with_all(["extract", "list"])
                 .action(ArgAction::Append)
                 .value_parser(clap::value_parser!(PathBuf)),
-            // arg!(-h --dereference "Follow symlinks"),
+            arg!(-h --dereference "Follow symlinks; archive and dump the files they point to")
+                .overrides_with("dereference"),
             // arg!(-p --"preserve-permissions" "Extract information about file permissions"),
             // Help
             arg!(--help "Print help information").action(ArgAction::Help),

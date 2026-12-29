@@ -72,6 +72,10 @@ pub enum TarError {
     #[error("{path}: File shrank by {missing} byte{}; padding with zeros", if *.missing == 1 { "" } else { "s" })]
     FileShrank { path: PathBuf, missing: u64 },
 
+    /// A file disappeared (or a dangling symlink could not be followed) during traversal
+    #[error("{path}: File removed before we read it")]
+    FileRemoved { path: PathBuf },
+
     /// Cannot extract an archive entry
     #[error("Cannot extract '{path}': {source}")]
     CannotExtract { path: PathBuf, source: io::Error },

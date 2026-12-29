@@ -8,12 +8,12 @@ use crate::errors::{
     finish_after_previous_errors, report_file_change, report_recoverable, TarError,
 };
 use crate::CompressionMode;
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::fs::{self, Metadata};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Component::{self, ParentDir, Prefix, RootDir};
 use std::path::{self, Path, PathBuf};
-use tar::{Builder, Header, HeaderMode};
+use tar::{Builder, EntryType, Header, HeaderMode};
 use uucore::error::UResult;
 
 #[derive(Clone, Debug)]
@@ -21,6 +21,7 @@ pub struct CreateOptions {
     pub allow_absolute: bool,
     pub verbose: bool,
     pub recursive: bool,
+    pub dereference: bool,
     pub compression: CompressionMode,
 }
 
@@ -30,9 +31,24 @@ impl Default for CreateOptions {
             allow_absolute: false,
             verbose: false,
             recursive: true,
+            dereference: false,
             compression: CompressionMode::None,
         }
     }
+}
+
+struct ArchiveState<W: Write, S: Write> {
+    builder: Builder<W>,
+    status_output: BufWriter<S>,
+    verbose: bool,
+    dereference: bool,
+    /// Records the first archived path for each `(dev, ino)` regular file when
+    /// dereferencing symlinks, so subsequent references become hard links.
+    seen_inodes: HashMap<(u64, u64), PathBuf>,
+    /// Active ancestor directory `(dev, ino)` stack while traversing with
+    /// `--dereference`, preventing infinite recursion on symlink cycles.
+    ancestors: Vec<(u64, u64)>,
+    had_recoverable_error: bool,
 }
 
 /// Create a tar archive from the specified files
@@ -60,53 +76,51 @@ pub fn create_archive(
         allow_absolute,
         verbose,
         recursive,
+        dereference,
         compression,
     } = *options;
     let output = BufWriter::new(output);
-    let mut status_output = BufWriter::new(status_output);
-
-    // Create Builder instance
     let writer = ArchiveWriter::new(output, compression)?;
     let mut builder = Builder::new(writer);
     builder.preserve_absolute(allow_absolute);
 
-    // Set when an operand could not be archived but the rest were, so that tar
-    // ends with "Exiting with failure status due to previous errors" like GNU tar.
-    let mut missing_operand = false;
+    let mut state = ArchiveState {
+        builder,
+        status_output: BufWriter::new(status_output),
+        verbose,
+        dereference,
+        seen_inodes: HashMap::new(),
+        ancestors: Vec::new(),
+        had_recoverable_error: false,
+    };
 
     // Add each file or directory to the archive
     for &path in files {
-        // A missing operand is reported and skipped; the other operands are
-        // still archived, as with GNU tar. `symlink_metadata` does not follow
-        // symlinks, so a dangling symlink is not treated as missing.
-        let metadata = match path.symlink_metadata() {
+        // A missing operand (or dangling symlink with -h) is reported and
+        // skipped; the other operands are still archived, as with GNU tar.
+        let metadata = match read_metadata(path, dereference) {
             Ok(metadata) => metadata,
             Err(source) => {
+                state.status_output.flush().map_err(TarError::Io)?;
                 report_recoverable(&TarError::CannotStat {
                     path: path.to_path_buf(),
                     source,
                 })?;
-                missing_operand = true;
+                state.had_recoverable_error = true;
                 continue;
             }
         };
-
-        if verbose {
-            print_verbose_tree(&mut status_output, path, recursive)?;
-            // Before any message about this operand on stderr.
-            status_output.flush().map_err(TarError::Io)?;
-        }
 
         let normalized_name = get_normalized_path(path, allow_absolute)?;
 
         if metadata.is_dir() {
             if recursive {
-                // If it's a directory, recursively add all contents
-                append_tree(&mut builder, path, &normalized_name)
+                append_dir_recursive(&mut state, path, path, &normalized_name, &metadata)
             } else {
                 // --no-recursion: the directory entry only, named with a trailing
-                // slash like the top directory added by append_tree
-                append_entry(&mut builder, path, &normalized_name.join(""), &metadata)
+                // slash like the top directory added by append_dir_recursive
+                state.print_verbose(path, true)?;
+                append_entry(&mut state, path, &normalized_name.join(""), &metadata)
             }
             .map_err(|e| {
                 with_io_context(e, |source| TarError::CannotAddDirectory {
@@ -115,8 +129,8 @@ pub fn create_archive(
                 })
             })?;
         } else {
-            // For files and symlinks, add them directly
-            append_entry(&mut builder, path, &normalized_name, &metadata).map_err(|e| {
+            state.print_verbose(path, false)?;
+            append_entry(&mut state, path, &normalized_name, &metadata).map_err(|e| {
                 with_io_context(e, |source| TarError::CannotAddFile {
                     path: path.to_path_buf(),
                     source,
@@ -125,62 +139,177 @@ pub fn create_archive(
         }
     }
 
-    builder.finish().map_err(TarError::CannotFinalizeArchive)?;
-    let writer = builder
+    state.status_output.flush().map_err(TarError::Io)?;
+    state
+        .builder
+        .finish()
+        .map_err(TarError::CannotFinalizeArchive)?;
+    let writer = state
+        .builder
         .into_inner()
         .map_err(|e| TarError::TarOperationError(format!("Failed to finalize archive: {e}")))?;
     writer.finish()?;
 
-    if missing_operand {
+    if state.had_recoverable_error {
         return finish_after_previous_errors();
     }
     Ok(())
 }
 
-/// Adds `src` and everything below it, `src` itself named `name/`, without
-/// following symlinks.
-fn append_tree<W: Write>(
-    builder: &mut Builder<W>,
-    src: &Path,
-    name: &Path,
-) -> Result<(), TarError> {
-    let mut stack = vec![src.to_path_buf()];
-    while let Some(entry) = stack.pop() {
-        let entry_name = name.join(entry.strip_prefix(src).unwrap_or(&entry));
-        let metadata = entry.symlink_metadata()?;
-        if metadata.is_dir() {
-            for child in fs::read_dir(&entry)? {
-                stack.push(child?.path());
-            }
-            // `/` with the leading slash stripped has no name of its own.
-            if entry_name != Path::new("") {
-                append_entry(builder, &entry, &entry_name, &metadata)?;
-            }
+impl<W: Write, S: Write> ArchiveState<W, S> {
+    fn print_verbose(&mut self, path: &Path, is_dir: bool) -> Result<(), TarError> {
+        if !self.verbose {
+            return Ok(());
+        }
+        if is_dir {
+            writeln!(
+                self.status_output,
+                "{}{}",
+                path.display(),
+                path::MAIN_SEPARATOR
+            )?;
         } else {
-            append_entry(builder, &entry, &entry_name, &metadata)?;
+            writeln!(self.status_output, "{}", path.display())?;
+        }
+        // Flush before any error or warning is written to stderr.
+        self.status_output.flush()?;
+        Ok(())
+    }
+}
+
+fn read_metadata(path: &Path, dereference: bool) -> io::Result<Metadata> {
+    if dereference {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    }
+}
+
+#[cfg(unix)]
+fn file_id(metadata: &Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_metadata: &Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// Recursively adds `dir` and everything below it, keeping `root` -> `root_name`
+/// mapping while guarding against directory symlink cycles when dereferencing.
+fn append_dir_recursive<W: Write, S: Write>(
+    state: &mut ArchiveState<W, S>,
+    root: &Path,
+    dir: &Path,
+    root_name: &Path,
+    metadata: &Metadata,
+) -> Result<(), TarError> {
+    let dir_id = if state.dereference {
+        file_id(metadata)
+    } else {
+        None
+    };
+
+    if let Some(id) = dir_id {
+        if state.ancestors.contains(&id) {
+            state.status_output.flush()?;
+            report_recoverable(&TarError::CannotStat {
+                path: dir.to_path_buf(),
+                source: io::Error::other("Too many levels of symbolic links"),
+            })?;
+            state.had_recoverable_error = true;
+            return Ok(());
+        }
+        state.ancestors.push(id);
+    }
+
+    let result = append_dir_contents(state, root, dir, root_name, metadata);
+
+    if dir_id.is_some() {
+        state.ancestors.pop();
+    }
+
+    result
+}
+
+fn append_dir_contents<W: Write, S: Write>(
+    state: &mut ArchiveState<W, S>,
+    root: &Path,
+    dir: &Path,
+    root_name: &Path,
+    metadata: &Metadata,
+) -> Result<(), TarError> {
+    let entry_name = root_name.join(dir.strip_prefix(root).unwrap_or(dir));
+    state.print_verbose(dir, true)?;
+    // `/` with the leading slash stripped has no name of its own.
+    if entry_name != Path::new("") {
+        append_entry(state, dir, &entry_name, metadata)?;
+    }
+
+    for child in fs::read_dir(dir)? {
+        let child_path = child?.path();
+        let child_meta = match read_metadata(&child_path, state.dereference) {
+            Ok(meta) => meta,
+            Err(source) => {
+                state.status_output.flush()?;
+                if source.kind() == io::ErrorKind::NotFound {
+                    report_file_change(&TarError::FileRemoved { path: child_path })?;
+                } else {
+                    report_recoverable(&TarError::CannotStat {
+                        path: child_path,
+                        source,
+                    })?;
+                    state.had_recoverable_error = true;
+                }
+                continue;
+            }
+        };
+
+        if child_meta.is_dir() {
+            append_dir_recursive(state, root, &child_path, root_name, &child_meta)?;
+        } else {
+            let child_name = root_name.join(child_path.strip_prefix(root).unwrap_or(&child_path));
+            state.print_verbose(&child_path, false)?;
+            append_entry(state, &child_path, &child_name, &child_meta)?;
         }
     }
     Ok(())
 }
 
-/// Adds one entry under `name`. `metadata` is the entry's own, not its target's.
-fn append_entry<W: Write>(
-    builder: &mut Builder<W>,
+/// Adds one entry under `name`. `metadata` is the entry's own (or its target's
+/// when `--dereference` is enabled).
+fn append_entry<W: Write, S: Write>(
+    state: &mut ArchiveState<W, S>,
     src: &Path,
     name: &Path,
     metadata: &Metadata,
 ) -> Result<(), TarError> {
     let file_type = metadata.file_type();
     if file_type.is_file() {
-        return append_file(builder, src, name);
+        if let Some(id) = state.dereference.then(|| file_id(metadata)).flatten() {
+            if let Some(target) = state.seen_inodes.get(&id) {
+                let mut header = entry_header(metadata)?;
+                header.set_entry_type(EntryType::Link);
+                header.set_size(0);
+                state.builder.append_link(&mut header, name, target)?;
+                return Ok(());
+            }
+            append_file(&mut state.builder, src, name)?;
+            state.seen_inodes.insert(id, name.to_path_buf());
+            return Ok(());
+        }
+        return append_file(&mut state.builder, src, name);
     }
     let mut header = entry_header(metadata)?;
     if file_type.is_dir() {
-        builder.append_data(&mut header, name, io::empty())?;
+        state.builder.append_data(&mut header, name, io::empty())?;
     } else if file_type.is_symlink() {
-        builder.append_link(&mut header, name, fs::read_link(src)?)?;
+        state
+            .builder
+            .append_link(&mut header, name, fs::read_link(src)?)?;
     } else {
-        append_special(builder, header, src, name, metadata)?;
+        append_special(&mut state.builder, header, src, name, metadata)?;
     }
     Ok(())
 }
@@ -273,28 +402,6 @@ fn with_io_context(err: TarError, context: impl FnOnce(io::Error) -> TarError) -
     }
 }
 
-fn print_verbose_tree(status_output: &mut impl Write, path: &Path, recursive: bool) -> UResult<()> {
-    let tree = if recursive {
-        get_tree(path)?
-    } else {
-        vec![path.to_path_buf()]
-    };
-    let to_print = tree
-        .iter()
-        .map(|p| (is_real_dir(p), p.display().to_string()))
-        .map(|(is_dir, path)| {
-            if is_dir {
-                format!("{}{}", path, path::MAIN_SEPARATOR)
-            } else {
-                path
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    writeln!(status_output, "{to_print}").map_err(TarError::Io)?;
-    Ok(())
-}
-
 fn get_normalized_path(path: &Path, allow_absolute: bool) -> Result<PathBuf, TarError> {
     if let Some(normalized) = normalize_path(path, allow_absolute) {
         let original_components: Vec<Component> = path.components().collect();
@@ -310,30 +417,6 @@ fn get_normalized_path(path: &Path, allow_absolute: bool) -> Result<PathBuf, Tar
     } else {
         Ok(path.to_path_buf())
     }
-}
-
-/// Returns true for a directory, but not for a symlink to a directory, which
-/// is archived as a symlink.
-fn is_real_dir(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|m| m.is_dir())
-}
-
-fn get_tree(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
-    let mut paths = Vec::new();
-    let mut stack = VecDeque::new();
-    stack.push_back(path.to_path_buf());
-
-    while let Some(current) = stack.pop_back() {
-        paths.push(current.clone());
-        if is_real_dir(&current) {
-            for entry in fs::read_dir(current)? {
-                let child = entry?.path();
-                stack.push_back(child);
-            }
-        }
-    }
-
-    Ok(paths)
 }
 
 fn normalize_path(path: &Path, allow_absolute: bool) -> Option<PathBuf> {

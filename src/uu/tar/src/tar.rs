@@ -122,6 +122,107 @@ fn usage_error(code: i32, msg: impl Into<String>) -> Box<dyn uucore::error::UErr
     uucore::error::USimpleError::new(code, msg)
 }
 
+/// Strips one recognized compressed-tar or compression+`.tar` suffix from a
+/// byte slice, returning `None` when no known suffix matches or the resulting
+/// stem is empty.
+fn strip_archive_suffix_bytes(name: &[u8]) -> Option<&[u8]> {
+    const SHORTHAND: &[&[u8]] = &[
+        b".tgz", b".taz", b".taZ", b".tbz", b".tbz2", b".tz2", b".txz", b".tzst", b".tlz",
+    ];
+    const COMPRESSED: &[&[u8]] = &[
+        b".gz", b".bz2", b".xz", b".zst", b".Z", b".lz", b".lzma", b".lzo",
+    ];
+
+    let stem = if let Some(rest) = SHORTHAND.iter().find_map(|s| name.strip_suffix(*s)) {
+        rest
+    } else if let Some(rest) = COMPRESSED.iter().find_map(|s| name.strip_suffix(*s)) {
+        rest.strip_suffix(b".tar").unwrap_or(rest)
+    } else {
+        name.strip_suffix(b".tar")?
+    };
+
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem)
+    }
+}
+
+/// Deduces the `--one-top-level` directory name from the archive path's base
+/// name by stripping one known tar/compression suffix, like GNU tar.
+fn deduce_top_level_dir(archive_path: &Path) -> Option<PathBuf> {
+    if archive_path == Path::new("-") {
+        return None;
+    }
+    let file_name = archive_path.file_name()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let stem = strip_archive_suffix_bytes(file_name.as_bytes())?;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(stem.to_vec())))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = file_name.to_str()?;
+        let stem = strip_archive_suffix_bytes(text.as_bytes())?;
+        Some(PathBuf::from(std::str::from_utf8(stem).ok()?))
+    }
+}
+
+/// Trims trailing path separators from a `--one-top-level=DIR` value and
+/// returns `None` when it refers to the current directory (`.` or empty).
+fn normalize_top_level_dir(dir: &Path) -> Option<PathBuf> {
+    let trimmed = trim_trailing_separators(dir);
+    if trimmed.as_os_str().is_empty() || trimmed == Path::new(".") {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+#[cfg(unix)]
+fn trim_trailing_separators(path: &Path) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mut bytes = path.as_os_str().as_bytes();
+    while bytes.len() > 1 && bytes.ends_with(b"/") {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+}
+
+#[cfg(not(unix))]
+fn trim_trailing_separators(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    let trimmed = if text.len() > 1 {
+        text.trim_end_matches(|c| c == '/' || c == '\\')
+    } else {
+        text.as_ref()
+    };
+    PathBuf::from(trimmed)
+}
+
+/// Resolves `--one-top-level[=DIR]`. When passed without `=DIR`, deduces the
+/// directory name from `-f ARCHIVE` and fails with exit code 2 if it cannot.
+fn resolve_one_top_level(matches: &ArgMatches) -> UResult<Option<PathBuf>> {
+    if matches.value_source("one-top-level").is_none() {
+        return Ok(None);
+    }
+
+    if let Some(explicit) = matches.get_one::<PathBuf>("one-top-level") {
+        return Ok(normalize_top_level_dir(explicit));
+    }
+
+    let archive_path = matches.get_one::<PathBuf>("file");
+    let deduced = archive_path.and_then(|path| deduce_top_level_dir(path));
+    match deduced {
+        Some(dir) => Ok(normalize_top_level_dir(&dir)),
+        None => Err(usage_error(
+            2,
+            "Cannot deduce top-level directory name; please set it explicitly with --one-top-level=DIR",
+        )),
+    }
+}
+
 #[uucore::main]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     // Collect args - the test framework may add util_name as args[1], so skip it if present
@@ -176,6 +277,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let verbose = matches.get_flag("verbose");
     let allow_absolute = matches.get_flag("absolute-names");
     let recursive = !matches.get_flag("no-recursion");
+    let one_top_level = resolve_one_top_level(&matches)?;
     let explicit_compression = if matches.get_flag("gzip") {
         Some(CompressionMode::Gzip)
     } else if matches.get_flag("zstd") {
@@ -190,13 +292,17 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             uucore::error::USimpleError::new(64, "option requires an argument -- 'f'")
         })?;
 
-        let compression = explicit_compression.unwrap_or(CompressionMode::Auto);
+        let options = operations::extract::ExtractOptions {
+            verbose,
+            compression: explicit_compression.unwrap_or(CompressionMode::Auto),
+            one_top_level: one_top_level.as_deref(),
+        };
         return if archive_path == Path::new("-") {
-            operations::extract::extract_archive(io::stdin(), verbose, compression)
+            operations::extract::extract_archive_with_options(io::stdin(), &options)
         } else {
             let file =
                 File::open(archive_path).map_err(|e| TarError::from_io_error(e, archive_path))?;
-            operations::extract::extract_archive(file, verbose, compression)
+            operations::extract::extract_archive_with_options(file, &options)
         };
     }
 
@@ -345,6 +451,15 @@ pub fn uu_app() -> Command {
             // Common options
             arg!(-v --verbose "Verbosely list files processed"),
             arg!(--"no-recursion" "Avoid descending automatically in directories"),
+            clap::Arg::new("one-top-level")
+                .long("one-top-level")
+                .value_name("DIR")
+                .help("Extract all files into DIR, or a directory named after the archive")
+                .num_args(0..=1)
+                .require_equals(true)
+                .overrides_with("one-top-level")
+                .conflicts_with("absolute-names")
+                .value_parser(path_value_parser()),
             // Member selection for -x/-t is not supported yet, so refuse it there.
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")
                 .conflicts_with_all(["extract", "list"])

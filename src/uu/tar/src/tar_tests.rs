@@ -162,3 +162,95 @@ fn test_uumain_dispatches_zstd_create_list_extract() {
         "hello"
     );
 }
+
+// --- --one-top-level ---
+
+#[test]
+fn test_deduce_top_level_dir_suffixes() {
+    for (input, expected) in [
+        ("loose.tar", Some("loose")),
+        ("loose.tar.gz", Some("loose")),
+        ("loose.tgz", Some("loose")),
+        ("loose.taz", Some("loose")),
+        ("loose.taZ", Some("loose")),
+        ("loose.tar.Z", Some("loose")),
+        ("loose.tar.bz2", Some("loose")),
+        ("loose.tbz", Some("loose")),
+        ("loose.tbz2", Some("loose")),
+        ("loose.tz2", Some("loose")),
+        ("loose.tar.xz", Some("loose")),
+        ("loose.txz", Some("loose")),
+        ("loose.tar.zst", Some("loose")),
+        ("loose.tzst", Some("loose")),
+        ("loose.tar.lz", Some("loose")),
+        ("loose.tlz", Some("loose")),
+        ("loose.tar.lzma", Some("loose")),
+        ("loose.tar.lzo", Some("loose")),
+        ("arch.gz", Some("arch")),
+        ("arch.zst", Some("arch")),
+        ("sub/dir/nested.tar.gz", Some("nested")),
+        ("multi.dot.tar.bz2", Some("multi.dot")),
+        ("g.tar.gz.tar", Some("g.tar.gz")),
+        ("h.tar.tar", Some("h.tar")),
+        ("-", None),
+        ("plain", None),
+        (".tar", None),
+        (".tar.gz", None),
+        ("foo.tZ", None),
+        ("foo.tzo", None),
+        ("foo.tar.lz4", None),
+        ("foo.tar.zstd", None),
+        ("foo.tar.gz.bak", None),
+    ] {
+        assert_eq!(
+            deduce_top_level_dir(Path::new(input)),
+            expected.map(PathBuf::from),
+            "input: {input}"
+        );
+    }
+}
+
+#[test]
+fn test_one_top_level_cli_parsing_overrides() {
+    let m = uu_app()
+        .try_get_matches_from([
+            "tar",
+            "-xf",
+            "a.tar",
+            "--one-top-level=first",
+            "--one-top-level=second",
+        ])
+        .unwrap();
+    assert_eq!(
+        m.get_one::<PathBuf>("one-top-level"),
+        Some(&PathBuf::from("second"))
+    );
+
+    // Later bare --one-top-level overrides an earlier explicit directory back to auto-deduce.
+    let m = uu_app()
+        .try_get_matches_from([
+            "tar",
+            "-xf",
+            "a.tar",
+            "--one-top-level=first",
+            "--one-top-level",
+        ])
+        .unwrap();
+    assert!(m.value_source("one-top-level").is_some());
+    assert_eq!(m.get_one::<PathBuf>("one-top-level"), None);
+
+    // Explicit empty --one-top-level= is distinguished from bare --one-top-level.
+    let m = uu_app()
+        .try_get_matches_from(["tar", "-xf", "plain", "--one-top-level="])
+        .unwrap();
+    assert_eq!(m.get_one::<PathBuf>("one-top-level"), Some(&PathBuf::new()));
+    assert_eq!(resolve_one_top_level(&m).unwrap(), None);
+
+    // Space-separated argument is not consumed by --one-top-level.
+    let m = uu_app()
+        .try_get_matches_from(["tar", "-xf", "a.tar", "--one-top-level", "member.txt"])
+        .unwrap();
+    assert_eq!(m.get_one::<PathBuf>("one-top-level"), None);
+    let files: Vec<&PathBuf> = m.get_many::<PathBuf>("files").unwrap().collect();
+    assert_eq!(files, vec![&PathBuf::from("member.txt")]);
+}

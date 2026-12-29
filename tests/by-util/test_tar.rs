@@ -2369,3 +2369,178 @@ fn test_create_file_modified_while_read_keeps_its_size() {
         "f: file changed as we read it",
     );
 }
+
+// --one-top-level tests
+
+#[test]
+fn test_extract_one_top_level_explicit_and_deduced() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a.txt", "alpha");
+    at.mkdir("dir");
+    at.write("dir/b.txt", "beta");
+
+    ucmd.args(&["-cf", "release.tar.gz", "-z", "a.txt", "dir"])
+        .succeeds();
+
+    // Auto-deduce from compressed archive name `release.tar.gz` -> `release/`.
+    at.mkdir("out_auto");
+    new_ucmd!()
+        .current_dir(at.plus_as_string("out_auto"))
+        .args(&["-xf", "../release.tar.gz", "--one-top-level"])
+        .succeeds();
+    assert_eq!(at.read("out_auto/release/a.txt"), "alpha");
+    assert_eq!(at.read("out_auto/release/dir/b.txt"), "beta");
+
+    // Explicit nested directory with trailing slash and verbose output (original member names).
+    at.mkdir("out_custom");
+    new_ucmd!()
+        .current_dir(at.plus_as_string("out_custom"))
+        .args(&["-xvf", "../release.tar.gz", "--one-top-level=sub/custom/"])
+        .succeeds()
+        .stdout_contains("a.txt")
+        .stdout_does_not_contain("sub/custom/a.txt");
+    assert_eq!(at.read("out_custom/sub/custom/a.txt"), "alpha");
+    assert_eq!(at.read("out_custom/sub/custom/dir/b.txt"), "beta");
+}
+
+#[test]
+fn test_extract_one_top_level_avoids_double_nesting_per_member() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir_all("src/foo");
+    at.write("src/foo/inside.txt", "in");
+    at.mkdir_all("src/foo_extra");
+    at.write("src/foo_extra/other.txt", "other");
+    at.write("src/loose.txt", "loose");
+
+    // Create archive with `./foo/inside.txt`, `foo_extra/other.txt`, and `loose.txt`.
+    ucmd.current_dir(at.plus_as_string("src"))
+        .args(&["-cf", "../foo.tar", "./foo", "foo_extra", "loose.txt"])
+        .succeeds();
+
+    at.mkdir("out");
+    new_ucmd!()
+        .current_dir(at.plus_as_string("out"))
+        .args(&["-xf", "../foo.tar", "--one-top-level"])
+        .succeeds();
+
+    // `./foo/inside.txt` already starts with `foo`, so it is not nested under `foo/foo/`.
+    assert_eq!(at.read("out/foo/inside.txt"), "in");
+    assert!(!at.dir_exists("out/foo/foo"));
+    // `foo_extra/` is a different component name, and `loose.txt` has no `foo/` prefix.
+    assert_eq!(at.read("out/foo/foo_extra/other.txt"), "other");
+    assert_eq!(at.read("out/foo/loose.txt"), "loose");
+}
+
+#[test]
+fn test_extract_one_top_level_empty_dot_and_empty_archive() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a.txt", "alpha");
+    ucmd.args(&["-cf", "plain", "a.txt"]).succeeds();
+
+    // Explicit `--one-top-level=` or `--one-top-level=.` extracts into `.`, even without a suffix.
+    at.mkdir("out_empty");
+    new_ucmd!()
+        .current_dir(at.plus_as_string("out_empty"))
+        .args(&["-xf", "../plain", "--one-top-level="])
+        .succeeds();
+    assert_eq!(at.read("out_empty/a.txt"), "alpha");
+
+    at.mkdir("out_dot");
+    new_ucmd!()
+        .current_dir(at.plus_as_string("out_dot"))
+        .args(&["-xf", "../plain", "--one-top-level=."])
+        .succeeds();
+    assert_eq!(at.read("out_dot/a.txt"), "alpha");
+
+    // An empty archive does not create the top-level directory.
+    at.write("empty_list", "");
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .args(&["-cf", "empty.tar", "-T", "empty_list"])
+        .succeeds();
+    at.mkdir("out_empty_arch");
+    new_ucmd!()
+        .current_dir(at.plus_as_string("out_empty_arch"))
+        .args(&["-xf", "../empty.tar", "--one-top-level=should_not_exist"])
+        .succeeds();
+    assert!(!at.dir_exists("out_empty_arch/should_not_exist"));
+}
+
+#[test]
+fn test_extract_one_top_level_errors_and_conflicts() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a.txt", "alpha");
+    ucmd.args(&["-cf", "plain", "a.txt"]).succeeds();
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .args(&["-cf", "ok.tar", "a.txt"])
+        .succeeds();
+
+    // Cannot deduce from plain name, stdin `-`, or `.tar` (even with -c / -t).
+    for args in [
+        &["-xf", "plain", "--one-top-level"][..],
+        &["-xf", "-", "--one-top-level"][..],
+        &["-tf", "plain", "--one-top-level"][..],
+        &["-cf", "plain2", "--one-top-level", "a.txt"][..],
+    ] {
+        new_ucmd!()
+            .current_dir(at.as_string())
+            .args(args)
+            .fails()
+            .code_is(2)
+            .stderr_contains("Cannot deduce top-level directory name")
+            .stderr_does_not_contain("not recoverable");
+    }
+
+    // Conflicts with -P / --absolute-names.
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .args(&["-xPf", "ok.tar", "--one-top-level=custom"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("cannot be used with");
+
+    // Extracting into an existing regular file fails with exit 2.
+    at.mkdir("out_file");
+    at.write("out_file/custom", "blocker");
+    new_ucmd!()
+        .current_dir(at.plus_as_string("out_file"))
+        .args(&["-xf", "../ok.tar", "--one-top-level=custom"])
+        .fails()
+        .code_is(2);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_extract_one_top_level_preserves_read_only_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir_all("src/ro");
+    at.write("src/ro/file.txt", "secret");
+    std::fs::set_permissions(at.plus("src/ro"), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    ucmd.current_dir(at.plus_as_string("src"))
+        .args(&["-cf", "../ro.tar", "ro"])
+        .succeeds();
+    std::fs::set_permissions(at.plus("src/ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    at.mkdir("out");
+    new_ucmd!()
+        .current_dir(at.plus_as_string("out"))
+        .args(&["-xf", "../ro.tar", "--one-top-level=wrapped"])
+        .succeeds();
+
+    assert_eq!(at.read("out/wrapped/ro/file.txt"), "secret");
+    let mode = std::fs::metadata(at.plus("out/wrapped/ro"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o555);
+    std::fs::set_permissions(
+        at.plus("out/wrapped/ro"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+}

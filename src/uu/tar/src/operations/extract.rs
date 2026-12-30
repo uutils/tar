@@ -159,21 +159,30 @@ fn prepare_hard_link<R: Read>(entry: &Entry<R>, path: &Path) -> io::Result<bool>
     if dest == target {
         return Ok(true);
     }
-    // Without a target the link fails anyway, so keep the existing file.
-    if !metadata.is_dir() && fs::symlink_metadata(&target).is_ok() {
+    // When the link is going to fail anyway, keep the existing file.
+    if !metadata.is_dir() && can_be_linked_to(&target) {
         fs::remove_file(&dest)?;
     }
     Ok(false)
 }
 
+/// Whether a hard link to `target` can be made: directories cannot be linked
+/// to, and tar-rs refuses a target that is missing or that resolves to a path
+/// outside of the target directory.
+fn can_be_linked_to(target: &Path) -> bool {
+    fs::symlink_metadata(target).is_ok_and(|metadata| !metadata.is_dir())
+        && is_inside_cwd(target).unwrap_or(false)
+}
+
 fn parent_is_inside_cwd(path: &Path) -> io::Result<bool> {
-    let cwd = fs::canonicalize(".")?;
     match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => {
-            Ok(fs::canonicalize(parent)?.starts_with(&cwd))
-        }
+        Some(parent) if !parent.as_os_str().is_empty() => is_inside_cwd(parent),
         _ => Ok(true),
     }
+}
+
+fn is_inside_cwd(path: &Path) -> io::Result<bool> {
+    Ok(fs::canonicalize(path)?.starts_with(fs::canonicalize(".")?))
 }
 
 /// The relative path `unpack_in` uses for a member name, or `None` for a name

@@ -8,7 +8,9 @@ use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{self, PathBuf};
 use std::process::Stdio;
 
-use tar_rs_crate::{Archive as TarRsArchive, Builder as TarRsBuilder, Header as TarRsHeader};
+use tar_rs_crate::{
+    Archive as TarRsArchive, Builder as TarRsBuilder, EntryType, Header as TarRsHeader,
+};
 use uutests::{at_and_ucmd, new_ucmd};
 
 /// Size of a single tar block in bytes (per POSIX specification).
@@ -2370,8 +2372,9 @@ fn test_create_file_modified_while_read_keeps_its_size() {
     );
 }
 
-/// Builds an archive with regular file `a` followed by hard links to it.
-fn archive_with_hard_links(links: &[&str]) -> Vec<u8> {
+/// Builds an archive with regular file `a` followed by links, each given as
+/// its name, type and target.
+fn archive_with_links(links: &[(&str, EntryType, &str)]) -> Vec<u8> {
     let mut tar_bytes = Vec::new();
     {
         let mut builder = TarRsBuilder::new(&mut tar_bytes);
@@ -2381,12 +2384,12 @@ fn archive_with_hard_links(links: &[&str]) -> Vec<u8> {
         builder
             .append_data(&mut header, "a", Cursor::new("hello"))
             .unwrap();
-        for link in links {
+        for (name, entry_type, target) in links {
             let mut header = TarRsHeader::new_gnu();
-            header.set_entry_type(tar_rs_crate::EntryType::Link);
-            header.set_mode(0o644);
+            header.set_entry_type(*entry_type);
+            header.set_mode(0o777);
             header.set_size(0);
-            builder.append_link(&mut header, link, "a").unwrap();
+            builder.append_link(&mut header, name, target).unwrap();
         }
         builder.finish().unwrap();
     }
@@ -2397,7 +2400,7 @@ fn archive_with_hard_links(links: &[&str]) -> Vec<u8> {
 fn test_extract_hard_link_to_itself() {
     // What `tar -cf x.tar a a` produces: the second `a` is a link to the first.
     let (at, mut ucmd) = at_and_ucmd!();
-    at.write_bytes("x.tar", &archive_with_hard_links(&["a"]));
+    at.write_bytes("x.tar", &archive_with_links(&[("a", EntryType::Link, "a")]));
     at.mkdir("out");
 
     ucmd.args(&["-xf", "../x.tar"])
@@ -2411,7 +2414,8 @@ fn test_extract_hard_link_to_itself() {
 #[test]
 fn test_extract_hard_link_replaces_existing_file() {
     let (at, mut ucmd) = at_and_ucmd!();
-    at.write_bytes("x.tar", &archive_with_hard_links(&["b", "c"]));
+    let links = [("b", EntryType::Link, "a"), ("c", EntryType::Link, "a")];
+    at.write_bytes("x.tar", &archive_with_links(&links));
     at.mkdir("out");
     at.write("out/b", "unrelated");
     at.write("out/c", "unrelated");
@@ -2428,7 +2432,8 @@ fn test_extract_hard_link_replaces_existing_file() {
 #[test]
 fn test_extract_hard_links_twice() {
     let (at, _ucmd) = at_and_ucmd!();
-    at.write_bytes("x.tar", &archive_with_hard_links(&["b", "c"]));
+    let links = [("b", EntryType::Link, "a"), ("c", EntryType::Link, "a")];
+    at.write_bytes("x.tar", &archive_with_links(&links));
     at.mkdir("out");
 
     for _ in 0..2 {
@@ -2450,35 +2455,67 @@ fn test_extract_hard_link_does_not_remove_through_symlink() {
     at.mkdir("out");
     at.mkdir("outside");
     at.write("outside/victim", "keep");
-
-    let mut tar_bytes = Vec::new();
-    {
-        let mut builder = TarRsBuilder::new(&mut tar_bytes);
-        let mut header = TarRsHeader::new_gnu();
-        header.set_mode(0o644);
-        header.set_size(5);
-        builder
-            .append_data(&mut header, "a", Cursor::new("hello"))
-            .unwrap();
-        let mut header = TarRsHeader::new_gnu();
-        header.set_entry_type(tar_rs_crate::EntryType::Symlink);
-        header.set_mode(0o777);
-        header.set_size(0);
-        builder.append_link(&mut header, "d", "../outside").unwrap();
-        let mut header = TarRsHeader::new_gnu();
-        header.set_entry_type(tar_rs_crate::EntryType::Link);
-        header.set_mode(0o644);
-        header.set_size(0);
-        builder.append_link(&mut header, "d/victim", "a").unwrap();
-        builder.finish().unwrap();
-    }
-    at.write_bytes("x.tar", &tar_bytes);
+    let links = [
+        ("d", EntryType::Symlink, "../outside"),
+        ("d/victim", EntryType::Link, "a"),
+    ];
+    at.write_bytes("x.tar", &archive_with_links(&links));
 
     ucmd.args(&["-xf", "../x.tar"])
         .current_dir(at.plus("out"))
-        .fails();
+        .fails()
+        .code_is(2);
 
     assert_eq!(at.read("outside/victim"), "keep");
+}
+
+#[test]
+#[cfg(unix)]
+fn test_extract_hard_link_to_refused_target_keeps_existing_file() {
+    // Through a symlink to outside, to such a symlink itself, and to a
+    // symlink that leads nowhere
+    for (symlink_target, link_target) in [
+        ("../outside", "d/secret"),
+        ("../outside/secret", "d"),
+        ("missing", "d"),
+    ] {
+        let (at, mut ucmd) = at_and_ucmd!();
+        at.mkdir("out");
+        at.write("out/b", "keep");
+        at.mkdir("outside");
+        at.write("outside/secret", "secret");
+        let links = [
+            ("d", EntryType::Symlink, symlink_target),
+            ("b", EntryType::Link, link_target),
+        ];
+        at.write_bytes("x.tar", &archive_with_links(&links));
+
+        ucmd.args(&["-xf", "../x.tar"])
+            .current_dir(at.plus("out"))
+            .fails()
+            .code_is(2);
+
+        assert_eq!(at.read("out/b"), "keep");
+    }
+}
+
+#[test]
+fn test_extract_hard_link_to_directory_keeps_existing_file() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("out");
+    at.mkdir("out/dir");
+    at.write("out/b", "keep");
+    at.write_bytes(
+        "x.tar",
+        &archive_with_links(&[("b", EntryType::Link, "dir")]),
+    );
+
+    ucmd.args(&["-xf", "../x.tar"])
+        .current_dir(at.plus("out"))
+        .fails()
+        .code_is(2);
+
+    assert_eq!(at.read("out/b"), "keep");
 }
 
 #[test]
@@ -2486,22 +2523,15 @@ fn test_extract_hard_link_to_missing_target_keeps_existing_file() {
     let (at, mut ucmd) = at_and_ucmd!();
     at.mkdir("out");
     at.write("out/b", "keep");
-
-    let mut tar_bytes = Vec::new();
-    {
-        let mut builder = TarRsBuilder::new(&mut tar_bytes);
-        let mut header = TarRsHeader::new_gnu();
-        header.set_entry_type(tar_rs_crate::EntryType::Link);
-        header.set_mode(0o644);
-        header.set_size(0);
-        builder.append_link(&mut header, "b", "missing").unwrap();
-        builder.finish().unwrap();
-    }
-    at.write_bytes("x.tar", &tar_bytes);
+    at.write_bytes(
+        "x.tar",
+        &archive_with_links(&[("b", EntryType::Link, "missing")]),
+    );
 
     ucmd.args(&["-xf", "../x.tar"])
         .current_dir(at.plus("out"))
-        .fails();
+        .fails()
+        .code_is(2);
 
     assert_eq!(at.read("out/b"), "keep");
 }

@@ -120,36 +120,11 @@ fn path_value_parser() -> impl clap::builder::TypedValueParser<Value = PathBuf> 
 /// followed by "Error is not recoverable": recording the code first tells the
 /// binary that this is not a fatal runtime error.
 fn usage_error(code: i32, msg: impl Into<String>) -> Box<dyn uucore::error::UError> {
-    uucore::error::set_exit_code(code);
-    uucore::error::USimpleError::new(code, msg)
-}
-
-#[cfg(unix)]
-fn os_str_bytes(s: &OsStr) -> std::borrow::Cow<'_, [u8]> {
-    use std::os::unix::ffi::OsStrExt;
-    std::borrow::Cow::Borrowed(s.as_bytes())
-}
-
-#[cfg(not(unix))]
-fn os_str_bytes(s: &OsStr) -> std::borrow::Cow<'_, [u8]> {
-    match s.to_string_lossy() {
-        std::borrow::Cow::Borrowed(text) => std::borrow::Cow::Borrowed(text.as_bytes()),
-        std::borrow::Cow::Owned(text) => std::borrow::Cow::Owned(text.into_bytes()),
+    TarError::Usage {
+        code,
+        message: msg.into(),
     }
-}
-
-#[cfg(unix)]
-fn bytes_to_os_string(bytes: Vec<u8>) -> OsString {
-    use std::os::unix::ffi::OsStringExt;
-    OsString::from_vec(bytes)
-}
-
-#[cfg(not(unix))]
-fn bytes_to_os_string(bytes: Vec<u8>) -> OsString {
-    match String::from_utf8(bytes) {
-        Ok(s) => OsString::from(s),
-        Err(err) => OsString::from(String::from_utf8_lossy(err.as_bytes()).into_owned()),
-    }
+    .into_uerror()
 }
 
 /// Decodes a backslash escape sequence starting right after `\` (matching GNU
@@ -200,10 +175,6 @@ fn unescape_tar_option_backslash(bytes: &[u8], idx: &mut usize, out: &mut Vec<u8
     }
 }
 
-fn missing_closing_quote() -> TarError {
-    TarError::TarOperationError("cannot split TAR_OPTIONS: missing closing quote".to_string())
-}
-
 fn read_single_quoted(bytes: &[u8], i: &mut usize, token: &mut Vec<u8>) -> Result<(), TarError> {
     *i += 1;
     while *i < bytes.len() {
@@ -214,7 +185,7 @@ fn read_single_quoted(bytes: &[u8], i: &mut usize, token: &mut Vec<u8>) -> Resul
         token.push(bytes[*i]);
         *i += 1;
     }
-    Err(missing_closing_quote())
+    Err(TarError::TarOptionsMissingClosingQuote)
 }
 
 fn read_double_quoted(bytes: &[u8], i: &mut usize, token: &mut Vec<u8>) -> Result<(), TarError> {
@@ -228,7 +199,7 @@ fn read_double_quoted(bytes: &[u8], i: &mut usize, token: &mut Vec<u8>) -> Resul
             b'\\' => {
                 *i += 1;
                 if *i >= bytes.len() {
-                    return Err(missing_closing_quote());
+                    return Err(TarError::TarOptionsMissingClosingQuote);
                 }
                 unescape_tar_option_backslash(bytes, i, token);
             }
@@ -238,7 +209,7 @@ fn read_double_quoted(bytes: &[u8], i: &mut usize, token: &mut Vec<u8>) -> Resul
             }
         }
     }
-    Err(missing_closing_quote())
+    Err(TarError::TarOptionsMissingClosingQuote)
 }
 
 /// Splits the value of `TAR_OPTIONS` into argument tokens.
@@ -248,7 +219,7 @@ fn read_double_quoted(bytes: &[u8], i: &mut usize, token: &mut Vec<u8>) -> Resul
 /// backslash escapes, and unquoted backslashes escape the following character
 /// (or are dropped at end of input). An unclosed quote returns an error.
 fn split_tar_options(raw: &OsStr) -> Result<Vec<OsString>, TarError> {
-    let bytes = os_str_bytes(raw);
+    let bytes = uucore::os_str_as_bytes_lossy(raw);
     let mut tokens = Vec::new();
     let mut i = 0;
 
@@ -279,7 +250,11 @@ fn split_tar_options(raw: &OsStr) -> Result<Vec<OsString>, TarError> {
             }
         }
 
-        tokens.push(bytes_to_os_string(token));
+        let os_token = uucore::os_string_from_vec(token).map_err(|err| TarError::Usage {
+            code: err.code(),
+            message: err.to_string(),
+        })?;
+        tokens.push(os_token);
     }
 
     Ok(tokens)
@@ -291,25 +266,10 @@ enum ParsedTarOptions {
     Matches(ArgMatches),
 }
 
-#[derive(Debug)]
-enum ParseError {
-    Usage { code: i32, msg: String },
-    Fatal(TarError),
-}
-
-impl ParseError {
-    fn into_uerror(self) -> Box<dyn uucore::error::UError> {
-        match self {
-            Self::Usage { code, msg } => usage_error(code, msg),
-            Self::Fatal(err) => err.into(),
-        }
-    }
-}
-
 fn parse_clap_matches(
     args: Vec<OsString>,
     from_tar_options: bool,
-) -> Result<Option<ArgMatches>, ParseError> {
+) -> Result<Option<ArgMatches>, TarError> {
     match uu_app().try_get_matches_from(args) {
         Ok(matches) => Ok(Some(matches)),
         Err(err) => {
@@ -334,7 +294,7 @@ fn parse_clap_matches(
                         | clap::error::ErrorKind::ValueValidation => 2,
                         _ => 2,
                     };
-                    let msg = if from_tar_options {
+                    let message = if from_tar_options {
                         format!(
                             "{}\n{}: error parsing TAR_OPTIONS",
                             err.to_string().trim_end_matches('\n'),
@@ -343,15 +303,15 @@ fn parse_clap_matches(
                     } else {
                         err.to_string()
                     };
-                    Err(ParseError::Usage { code, msg })
+                    Err(TarError::Usage { code, message })
                 }
             }
         }
     }
 }
 
-fn parse_tar_options(program: &OsStr, raw: &OsStr) -> Result<ParsedTarOptions, ParseError> {
-    let tokens = split_tar_options(raw).map_err(ParseError::Fatal)?;
+fn parse_tar_options(program: &OsStr, raw: &OsStr) -> Result<ParsedTarOptions, TarError> {
+    let tokens = split_tar_options(raw)?;
     if tokens.is_empty() {
         return Ok(ParsedTarOptions::Empty);
     }
@@ -366,10 +326,7 @@ fn parse_tar_options(program: &OsStr, raw: &OsStr) -> Result<ParsedTarOptions, P
 
     // GNU tar rejects positional operands and -T/--files-from inside TAR_OPTIONS.
     if matches.contains_id("files") || matches.contains_id("files-from") {
-        return Err(ParseError::Usage {
-            code: 2,
-            msg: "non-option arguments in TAR_OPTIONS".to_string(),
-        });
+        return Err(TarError::TarOptionsNonOptionArguments);
     }
 
     Ok(ParsedTarOptions::Matches(matches))
@@ -404,7 +361,7 @@ struct ResolvedOptions<'a> {
 fn resolve_options<'a>(
     env_matches: Option<&'a ArgMatches>,
     matches: &'a ArgMatches,
-) -> Result<ResolvedOptions<'a>, ParseError> {
+) -> Result<ResolvedOptions<'a>, TarError> {
     let env_flag = |id: &str| env_matches.is_some_and(|m| m.get_flag(id));
     let create = env_flag("create") || matches.get_flag("create");
     let extract = env_flag("extract") || matches.get_flag("extract");
@@ -414,43 +371,14 @@ fn resolve_options<'a>(
         (true, false, false) => Operation::Create,
         (false, true, false) => Operation::Extract,
         (false, false, true) => Operation::List,
-        (false, false, false) => {
-            return Err(ParseError::Usage {
-                code: 2,
-                msg: "You must specify one of the '-c', '-x', or '-t' options".to_string(),
-            });
-        }
-        _ => {
-            return Err(ParseError::Usage {
-                code: 2,
-                msg: "You may not specify more than one '-c', '-t', or '-x' option".to_string(),
-            });
-        }
+        (false, false, false) => return Err(TarError::NoOperationSpecified),
+        _ => return Err(TarError::MultipleOperations),
     };
-
-    if matches!(operation, Operation::Extract | Operation::List)
-        && matches.contains_id("files-from")
-    {
-        let mode = match operation {
-            Operation::Extract => "--extract",
-            Operation::List => "--list",
-            Operation::Create => unreachable!(),
-        };
-        return Err(ParseError::Usage {
-            code: 2,
-            msg: format!("the argument '{mode}' cannot be used with '--files-from <FILE>'"),
-        });
-    }
 
     let env_file = env_matches.and_then(|m| m.get_one::<PathBuf>("file"));
     let cli_file = matches.get_one::<PathBuf>("file");
     let archive_path = match (env_file, cli_file) {
-        (Some(_), Some(_)) => {
-            return Err(ParseError::Usage {
-                code: 2,
-                msg: "Multiple archive files require '-M' option".to_string(),
-            });
-        }
+        (Some(_), Some(_)) => return Err(TarError::MultipleArchiveFiles),
         (Some(path), None) | (None, Some(path)) => Some(path),
         (None, None) => None,
     };
@@ -464,6 +392,10 @@ fn resolve_options<'a>(
         explicit_compression: explicit_compression(matches)
             .or_else(|| env_matches.and_then(explicit_compression)),
     })
+}
+
+fn require_archive_path(archive_path: Option<&PathBuf>) -> UResult<&PathBuf> {
+    archive_path.ok_or_else(|| usage_error(64, "option requires an argument -- 'f'"))
 }
 
 #[uucore::main]
@@ -491,7 +423,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             .first()
             .map(OsString::as_os_str)
             .unwrap_or_else(|| OsStr::new("tar"));
-        match parse_tar_options(program, &raw).map_err(ParseError::into_uerror)? {
+        match parse_tar_options(program, &raw).map_err(TarError::into_uerror)? {
             ParsedTarOptions::Empty => None,
             ParsedTarOptions::ExitEarly => return Ok(()),
             ParsedTarOptions::Matches(m) => Some(m),
@@ -504,20 +436,20 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     // where the first operand is a key rather than a flag-prefixed option.
     let args_to_parse = expand_posix_keystring(args_to_parse);
 
-    let Some(matches) =
-        parse_clap_matches(args_to_parse, false).map_err(ParseError::into_uerror)?
+    let Some(matches) = parse_clap_matches(args_to_parse, false).map_err(TarError::into_uerror)?
     else {
         return Ok(());
     };
 
     let resolved =
-        resolve_options(env_matches.as_ref(), &matches).map_err(ParseError::into_uerror)?;
-    let archive_path = resolved.archive_path.ok_or_else(|| {
-        uucore::error::USimpleError::new(64, "option requires an argument -- 'f'")
-    })?;
+        resolve_options(env_matches.as_ref(), &matches).map_err(TarError::into_uerror)?;
 
     match resolved.operation {
         Operation::Extract => {
+            if matches.contains_id("files-from") {
+                return Err(TarError::FilesFromConflict { mode: "--extract" }.into_uerror());
+            }
+            let archive_path = require_archive_path(resolved.archive_path)?;
             let compression = resolved
                 .explicit_compression
                 .unwrap_or(CompressionMode::Auto);
@@ -530,6 +462,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             }
         }
         Operation::Create => {
+            let archive_path = require_archive_path(resolved.archive_path)?;
             let files = files_to_archive(&matches)?;
             let files: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
 
@@ -568,6 +501,10 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             }
         }
         Operation::List => {
+            if matches.contains_id("files-from") {
+                return Err(TarError::FilesFromConflict { mode: "--list" }.into_uerror());
+            }
+            let archive_path = require_archive_path(resolved.archive_path)?;
             let compression = resolved
                 .explicit_compression
                 .unwrap_or(CompressionMode::Auto);

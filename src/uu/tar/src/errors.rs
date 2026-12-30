@@ -95,6 +95,34 @@ pub enum TarError {
     /// Errors that were reported earlier and recovered from
     #[error("Exiting with failure status due to previous errors")]
     PreviousErrors,
+
+    /// `TAR_OPTIONS` contains an unclosed quote
+    #[error("cannot split TAR_OPTIONS: missing closing quote")]
+    TarOptionsMissingClosingQuote,
+
+    /// `TAR_OPTIONS` contains positional operands or `-T`/`--files-from`
+    #[error("non-option arguments in TAR_OPTIONS")]
+    TarOptionsNonOptionArguments,
+
+    /// Neither `-c`, `-x`, nor `-t` was specified
+    #[error("You must specify one of the '-c', '-x', or '-t' options")]
+    NoOperationSpecified,
+
+    /// More than one of `-c`, `-t`, `-x` was specified
+    #[error("You may not specify more than one '-c', '-t', or '-x' option")]
+    MultipleOperations,
+
+    /// Multiple `-f` archive files were given without `-M`
+    #[error("Multiple archive files require '-M' option")]
+    MultipleArchiveFiles,
+
+    /// `-T`/`--files-from` was combined with an unsupported operation
+    #[error("the argument '{mode}' cannot be used with '--files-from <FILE>'")]
+    FilesFromConflict { mode: &'static str },
+
+    /// Command-line or `TAR_OPTIONS` usage error with its exit status
+    #[error("{message}")]
+    Usage { code: i32, message: String },
 }
 
 impl TarError {
@@ -109,6 +137,27 @@ impl TarError {
             },
             _ => TarError::Io(err),
         }
+    }
+
+    /// Converts this error into a boxed `UError`, pre-setting the exit code for
+    /// usage errors so `tarapp` does not print "Error is not recoverable".
+    pub fn into_uerror(self) -> Box<dyn UError> {
+        if self.is_usage_error() {
+            set_exit_code(self.code());
+        }
+        Box::new(self)
+    }
+
+    fn is_usage_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Usage { .. }
+                | Self::TarOptionsNonOptionArguments
+                | Self::NoOperationSpecified
+                | Self::MultipleOperations
+                | Self::MultipleArchiveFiles
+                | Self::FilesFromConflict { .. }
+        )
     }
 }
 
@@ -148,6 +197,9 @@ pub fn finish_after_previous_errors() -> UResult<()> {
 impl UError for TarError {
     /// Returns the exit code for this error type
     fn code(&self) -> i32 {
-        2 // TarError variants exit with code 2; argument/usage errors use code 64 (see tar.rs)
+        match self {
+            Self::Usage { code, .. } => *code,
+            _ => 2,
+        }
     }
 }

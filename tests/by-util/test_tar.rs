@@ -2423,15 +2423,27 @@ fn test_tar_options_quoting_escaping_and_cli_compression_override() {
         .succeeds();
     assert!(at.file_exists("my archive.tar.zst"));
 
-    // Verify the archive is actually zstd-compressed (not gzip).
-    let bytes = at.read_bytes("my archive.tar.zst");
-    assert_eq!(&bytes[..4], &[0x28, 0xb5, 0x2f, 0xfd]);
-
     // Bare `--` in TAR_OPTIONS does not stop CLI option parsing.
     new_ucmd!()
         .current_dir(at.as_string())
         .env("TAR_OPTIONS", "--")
         .args(&["--zstd", "-tf", "my archive.tar.zst"])
+        .succeeds()
+        .stdout_contains("a.txt");
+}
+
+#[test]
+fn test_tar_options_compression_only() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a.txt", "hello");
+
+    ucmd.env("TAR_OPTIONS", "-z")
+        .args(&["-cf", "out.tar.gz", "a.txt"])
+        .succeeds();
+
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .args(&["-tzf", "out.tar.gz"])
         .succeeds()
         .stdout_contains("a.txt");
 }
@@ -2492,6 +2504,25 @@ fn test_tar_options_errors() {
         .fails()
         .code_is(2)
         .stderr_contains("Multiple archive files require '-M' option")
+        .stderr_does_not_contain("not recoverable");
+
+    // Extract from TAR_OPTIONS combined with -T on the command line exits 2.
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .env("TAR_OPTIONS", "-x")
+        .args(&["-f", "out.tar", "-T", "list.txt"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("the argument '--extract' cannot be used with '--files-from <FILE>'")
+        .stderr_does_not_contain("not recoverable");
+
+    // Only TAR_OPTIONS="-z" with no operation exits 2.
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .env("TAR_OPTIONS", "-z")
+        .fails()
+        .code_is(2)
+        .stderr_contains("You must specify one of the '-c', '-x', or '-t' options")
         .stderr_does_not_contain("not recoverable");
 }
 

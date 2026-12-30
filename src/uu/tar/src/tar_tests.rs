@@ -258,12 +258,8 @@ fn test_parse_tar_options_rejects_non_option_args() {
             .err()
             .unwrap();
         assert!(
-            matches!(
-                err,
-                ParseError::Usage { code: 2, ref msg }
-                    if msg.contains("non-option arguments in TAR_OPTIONS")
-            ),
-            "unexpected error for {raw:?}"
+            matches!(err, TarError::TarOptionsNonOptionArguments),
+            "unexpected error for {raw:?}: {err}"
         );
     }
 }

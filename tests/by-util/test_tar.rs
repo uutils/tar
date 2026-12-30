@@ -2544,3 +2544,151 @@ fn test_extract_one_top_level_preserves_read_only_dir() {
     )
     .unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn test_extract_one_top_level_refuses_symlink_escape() {
+    use std::os::unix::fs::symlink;
+
+    let (at, _ucmd) = at_and_ucmd!();
+    at.mkdir("outside");
+
+    // Archive containing a symlink named after the top-level directory (`evil -> outside`)
+    // followed by a regular file `x` that would otherwise unpack into `evil/x`.
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = tar_rs_crate::Builder::new(&mut tar_bytes);
+
+        let mut link_hdr = tar_rs_crate::Header::new_gnu();
+        link_hdr.set_entry_type(tar_rs_crate::EntryType::Symlink);
+        link_hdr.set_mode(0o777);
+        link_hdr.set_size(0);
+        link_hdr.set_cksum();
+        builder
+            .append_link(&mut link_hdr, "evil", at.plus("outside"))
+            .unwrap();
+
+        let data = b"escaped";
+        let mut file_hdr = tar_rs_crate::Header::new_gnu();
+        file_hdr.set_mode(0o644);
+        file_hdr.set_size(data.len() as u64);
+        file_hdr.set_cksum();
+        builder.append_data(&mut file_hdr, "x", &data[..]).unwrap();
+
+        builder.finish().unwrap();
+    }
+    at.write_bytes("evil.tar", &tar_bytes);
+
+    at.mkdir("ext");
+    new_ucmd!()
+        .current_dir(at.plus_as_string("ext"))
+        .args(&["-xf", "../evil.tar", "--one-top-level"])
+        .fails()
+        .code_is(2);
+    assert!(!at.file_exists("outside/x"));
+
+    // Also refuse when `--one-top-level=evil/` has a trailing slash.
+    at.mkdir("ext_slash");
+    new_ucmd!()
+        .current_dir(at.plus_as_string("ext_slash"))
+        .args(&["-xf", "../evil.tar", "--one-top-level=evil/"])
+        .fails()
+        .code_is(2);
+    assert!(!at.file_exists("outside/x"));
+
+    // Also refuse a pre-existing symlink at the top-level directory.
+    at.write("ok.txt", "safe");
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .args(&["-cf", "ok.tar", "ok.txt"])
+        .succeeds();
+    at.mkdir("ext_pre");
+    symlink(at.plus("outside"), at.plus("ext_pre/ok")).unwrap();
+    new_ucmd!()
+        .current_dir(at.plus_as_string("ext_pre"))
+        .args(&["-xf", "../ok.tar", "--one-top-level"])
+        .fails()
+        .code_is(2);
+    assert!(!at.file_exists("outside/ok.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_extract_one_top_level_mixed_hard_links() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (at, _ucmd) = at_and_ucmd!();
+
+    // Case 1: `foo/a` (already under `foo`) and `b` hard-linked to `foo/a`.
+    let mut tar_a = Vec::new();
+    {
+        let mut builder = tar_rs_crate::Builder::new(&mut tar_a);
+
+        let data = b"shared-a";
+        let mut file_hdr = tar_rs_crate::Header::new_gnu();
+        file_hdr.set_mode(0o644);
+        file_hdr.set_size(data.len() as u64);
+        file_hdr.set_cksum();
+        builder
+            .append_data(&mut file_hdr, "foo/a", &data[..])
+            .unwrap();
+
+        let mut link_hdr = tar_rs_crate::Header::new_gnu();
+        link_hdr.set_entry_type(tar_rs_crate::EntryType::Link);
+        link_hdr.set_mode(0o644);
+        link_hdr.set_size(0);
+        link_hdr.set_cksum();
+        builder.append_link(&mut link_hdr, "b", "foo/a").unwrap();
+
+        builder.finish().unwrap();
+    }
+    at.write_bytes("foo.tar", &tar_a);
+
+    at.mkdir("ext1");
+    new_ucmd!()
+        .current_dir(at.plus_as_string("ext1"))
+        .args(&["-xf", "../foo.tar", "--one-top-level"])
+        .succeeds();
+    assert_eq!(at.read("ext1/foo/a"), "shared-a");
+    assert_eq!(at.read("ext1/foo/b"), "shared-a");
+    let meta_a = std::fs::metadata(at.plus("ext1/foo/a")).unwrap();
+    let meta_b = std::fs::metadata(at.plus("ext1/foo/b")).unwrap();
+    assert_eq!((meta_a.dev(), meta_a.ino()), (meta_b.dev(), meta_b.ino()));
+
+    // Case 2: `a` (placed under `foo/a`) and `foo/b` hard-linked to `a`.
+    let mut tar_b = Vec::new();
+    {
+        let mut builder = tar_rs_crate::Builder::new(&mut tar_b);
+
+        let data = b"shared-b";
+        let mut file_hdr = tar_rs_crate::Header::new_gnu();
+        file_hdr.set_mode(0o644);
+        file_hdr.set_size(data.len() as u64);
+        file_hdr.set_cksum();
+        builder.append_data(&mut file_hdr, "a", &data[..]).unwrap();
+
+        let mut link_hdr = tar_rs_crate::Header::new_gnu();
+        link_hdr.set_entry_type(tar_rs_crate::EntryType::Link);
+        link_hdr.set_mode(0o644);
+        link_hdr.set_size(0);
+        link_hdr.set_cksum();
+        builder.append_link(&mut link_hdr, "foo/b", "a").unwrap();
+
+        builder.finish().unwrap();
+    }
+    at.write_bytes("mixed2.tar", &tar_b);
+
+    at.mkdir("ext2");
+    new_ucmd!()
+        .current_dir(at.plus_as_string("ext2"))
+        .args(&["-xf", "../mixed2.tar", "--one-top-level=foo"])
+        .succeeds();
+    assert_eq!(at.read("ext2/foo/a"), "shared-b");
+    assert_eq!(at.read("ext2/foo/b"), "shared-b");
+    let meta_a2 = std::fs::metadata(at.plus("ext2/foo/a")).unwrap();
+    let meta_b2 = std::fs::metadata(at.plus("ext2/foo/b")).unwrap();
+    assert_eq!(
+        (meta_a2.dev(), meta_a2.ino()),
+        (meta_b2.dev(), meta_b2.ino())
+    );
+}

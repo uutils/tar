@@ -21,11 +21,17 @@ pub struct ExtractOptions<'a> {
     pub one_top_level: Option<&'a Path>,
 }
 
-/// Extract files from a tar archive
-///
-/// # Arguments
-///
-/// * `verbose` - Whether to print verbose output during extraction
+impl Default for ExtractOptions<'_> {
+    fn default() -> Self {
+        Self {
+            verbose: false,
+            compression: CompressionMode::None,
+            one_top_level: None,
+        }
+    }
+}
+
+/// Extract files from a tar archive.
 ///
 /// # Errors
 ///
@@ -33,23 +39,7 @@ pub struct ExtractOptions<'a> {
 /// - The archive file cannot be opened
 /// - The archive format is invalid
 /// - Files cannot be extracted due to I/O or permission errors
-pub fn extract_archive(
-    input: impl Read,
-    verbose: bool,
-    compression: CompressionMode,
-) -> UResult<()> {
-    extract_archive_with_options(
-        input,
-        &ExtractOptions {
-            verbose,
-            compression,
-            one_top_level: None,
-        },
-    )
-}
-
-/// Extract files from a tar archive with full extraction options.
-pub fn extract_archive_with_options(input: impl Read, options: &ExtractOptions<'_>) -> UResult<()> {
+pub fn extract_archive(input: impl Read, options: &ExtractOptions<'_>) -> UResult<()> {
     let reader = open_archive_reader(input, options.compression)?;
     let mut archive = Archive::new(reader);
     let mut out = BufWriter::new(io::stdout().lock());
@@ -89,16 +79,32 @@ pub fn extract_archive_with_options(input: impl Read, options: &ExtractOptions<'
             && !path.components().any(|c| c == Component::ParentDir)
         {
             let sort_key = dest.join(&rel_path);
-            directories.push((sort_key, dest, path, entry));
+            directories.push((sort_key, dest, rel_path, path, entry));
             continue;
         }
-        refused_member |= unpack_entry(&mut entry, path, dest, &mut created_top_dir, &mut out)?;
+        refused_member |= unpack_entry(
+            &mut entry,
+            &rel_path,
+            path,
+            dest,
+            options.one_top_level,
+            &mut created_top_dir,
+            &mut out,
+        )?;
     }
 
     // Children before parents, so a read-only parent is restored last
     directories.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, dest, path, mut entry) in directories {
-        refused_member |= unpack_entry(&mut entry, path, dest, &mut created_top_dir, &mut out)?;
+    for (_, dest, rel_path, path, mut entry) in directories {
+        refused_member |= unpack_entry(
+            &mut entry,
+            &rel_path,
+            path,
+            dest,
+            options.one_top_level,
+            &mut created_top_dir,
+            &mut out,
+        )?;
     }
 
     out.flush().map_err(TarError::Io)?;
@@ -155,42 +161,176 @@ fn warn_leading_slashes(
     Ok(())
 }
 
+/// Checks that `target` does not traverse any symbolic link component.
+/// For relative paths every existing component prefix is checked; for absolute
+/// paths only the final normalized path itself is checked so system symlinks
+/// such as `/var -> /private/var` on macOS remain allowed.
+fn reject_symlink_path(target: &Path, err_path: &Path) -> Result<(), TarError> {
+    if target.is_absolute() {
+        let normalized: PathBuf = target.components().collect();
+        return reject_symlink_entry(&normalized, err_path);
+    }
+    let mut prefix = PathBuf::new();
+    for component in target.components() {
+        prefix.push(component);
+        if matches!(component, Component::CurDir) {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(TarError::CannotExtract {
+                    path: err_path.to_path_buf(),
+                    source: io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("destination '{}' is a symbolic link", prefix.display()),
+                    ),
+                });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(source) => {
+                return Err(TarError::CannotExtract {
+                    path: err_path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_symlink_entry(path: &Path, err_path: &Path) -> Result<(), TarError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(TarError::CannotExtract {
+            path: err_path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("destination '{}' is a symbolic link", path.display()),
+            ),
+        }),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(TarError::CannotExtract {
+            path: err_path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Ensures `dest` (when `--one-top-level=DIR` is active) exists and does not
+/// point through a symbolic link (whether pre-existing or created by an earlier
+/// member in the archive).
+fn ensure_safe_top_dir(
+    dest: &Path,
+    path: &Path,
+    created_top_dir: &mut bool,
+) -> Result<(), TarError> {
+    if dest == Path::new(".") {
+        return Ok(());
+    }
+    let full_err_path = dest.join(path);
+    reject_symlink_path(dest, &full_err_path)?;
+    if !*created_top_dir {
+        fs::create_dir_all(dest).map_err(|source| TarError::CannotExtract {
+            path: full_err_path,
+            source,
+        })?;
+        *created_top_dir = true;
+    }
+    Ok(())
+}
+
+/// Handles a hard link whose member path and link target map to different base
+/// directories under `--one-top-level` (for example `foo/a` and `b -> foo/a`
+/// under `--one-top-level=foo`). Returns `Ok(true)` if handled, or `Ok(false)`
+/// to fall back to `entry.unpack_in(dest)`.
+fn try_unpack_mixed_hard_link<R: Read>(
+    entry: &Entry<R>,
+    rel_path: &Path,
+    path: &Path,
+    dest: &Path,
+    one_top_level: Option<&Path>,
+    created_top_dir: &mut bool,
+) -> Result<bool, TarError> {
+    let Some(top_dir) = one_top_level else {
+        return Ok(false);
+    };
+    if entry.header().entry_type() != EntryType::Link {
+        return Ok(false);
+    }
+    let Some(link_name) = entry.link_name().map_err(TarError::CannotReadEntryPath)? else {
+        return Ok(false);
+    };
+    if link_name.components().any(|c| c == Component::ParentDir) {
+        return Ok(false);
+    }
+
+    let link_rel = strip_leading_root_and_curdir(&link_name);
+    let src_base = extraction_dest(&link_rel, Some(top_dir));
+    if src_base == dest || rel_path.as_os_str().is_empty() || link_rel.as_os_str().is_empty() {
+        return Ok(false);
+    }
+
+    ensure_safe_top_dir(dest, path, created_top_dir)?;
+    ensure_safe_top_dir(src_base, &link_rel, created_top_dir)?;
+
+    let dst = dest.join(rel_path);
+    let src = src_base.join(&link_rel);
+    if let Some(parent) = dst.parent() {
+        reject_symlink_path(parent, path)?;
+        fs::create_dir_all(parent).map_err(|source| TarError::CannotExtract {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    if let Some(parent) = src.parent() {
+        reject_symlink_path(parent, path)?;
+    }
+
+    fs::hard_link(&src, &dst).map_err(|source| TarError::CannotExtract {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(true)
+}
+
 /// Unpacks one entry into `dest`. Returns true when the entry was refused,
 /// which has already been reported.
 fn unpack_entry<R: Read>(
     entry: &mut Entry<R>,
+    rel_path: &Path,
     path: PathBuf,
     dest: &Path,
+    one_top_level: Option<&Path>,
     created_top_dir: &mut bool,
     out: &mut impl Write,
 ) -> UResult<bool> {
     // Avoid creating the top-level directory for a member that will be refused
-    // for containing `..`.
-    if path.components().any(|c| c == Component::ParentDir) {
-        out.flush().map_err(TarError::Io)?;
-        report_recoverable(&TarError::MemberNameContainsDotDot { path })?;
-        return Ok(true);
-    }
-
-    if dest != Path::new(".") && !*created_top_dir {
-        fs::create_dir_all(dest).map_err(|e| TarError::CannotExtract {
-            path: dest.join(&path),
+    // for containing `..`; `unpack_in` also returns false for such members.
+    let refused = if path.components().any(|c| c == Component::ParentDir) {
+        true
+    } else if try_unpack_mixed_hard_link(
+        entry,
+        rel_path,
+        &path,
+        dest,
+        one_top_level,
+        created_top_dir,
+    )? {
+        false
+    } else {
+        ensure_safe_top_dir(dest, &path, created_top_dir)?;
+        !entry.unpack_in(dest).map_err(|e| TarError::CannotExtract {
+            path: path.clone(),
             source: e,
-        })?;
-        *created_top_dir = true;
-    }
+        })?
+    };
 
-    // `unpack_in` skips, and returns false for, a member whose name contains
-    // a `..` component, as it would escape the target directory.
-    let unpacked = entry.unpack_in(dest).map_err(|e| TarError::CannotExtract {
-        path: path.clone(),
-        source: e,
-    })?;
-    if !unpacked {
+    if refused {
         out.flush().map_err(TarError::Io)?;
         report_recoverable(&TarError::MemberNameContainsDotDot { path })?;
     }
-    Ok(!unpacked)
+    Ok(refused)
 }
 
 #[cfg(test)]

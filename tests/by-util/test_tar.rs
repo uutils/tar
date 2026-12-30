@@ -1285,6 +1285,9 @@ fn test_extract_reports_invalid_owner_as_root() {
         ("big", b"\x80\0\0\x01\0\0\0\x05", b"0000042\0"),
         ("group", b"0000033\0", b"\x80\0\0\x01\0\0\0\x05"),
         ("negative", &[0xff; 8], b"0000042\0"),
+        // -1 for lchown
+        ("max", b"\x80\0\0\0\xff\xff\xff\xff", b"0000042\0"),
+        ("max-group", b"0000033\0", b"\x80\0\0\0\xff\xff\xff\xff"),
         ("garbage", b"garbage!", b"0000042\0"),
         ("good", b"0000033\0", b"0000042\0"),
     ] {
@@ -1306,11 +1309,13 @@ fn test_extract_reports_invalid_owner_as_root() {
     let result = scene
         .cmd("fakeroot")
         .args(&["sh", "-c"])
-        .arg("\"$0\" tar -xf a.tar; echo $?; stat -c '%n %u:%g' big group negative garbage good")
+        .arg("\"$0\" tar -xf a.tar; echo $?; stat -c '%n %u:%g' big group negative max max-group garbage good")
         .arg(&scene.bin_path)
         .succeeds();
-    result.stdout_is("2\nbig 0:0\ngroup 0:0\nnegative 0:0\ngarbage 0:0\ngood 27:34\n");
-    for name in ["big", "group", "negative", "garbage"] {
+    result.stdout_is(
+        "2\nbig 0:0\ngroup 0:0\nnegative 0:0\nmax 0:0\nmax-group 0:0\ngarbage 0:0\ngood 27:34\n",
+    );
+    for name in ["big", "group", "negative", "max", "max-group", "garbage"] {
         result.stderr_contains(format!(
             ": {name}: Cannot change ownership: invalid user or group ID\n"
         ));

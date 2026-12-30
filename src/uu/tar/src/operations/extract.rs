@@ -156,6 +156,8 @@ fn restore_owner<R: Read>(entry: &Entry<R>, path: &Path) -> io::Result<()> {
         }
         id.ok()
             .and_then(|id| u32::try_from(id).ok())
+            // -1 for lchown, which keeps the current owner
+            .filter(|&id| id != u32::MAX)
             .map(Some)
             .ok_or_else(|| io::Error::other(TarError::InvalidOwner))
     };

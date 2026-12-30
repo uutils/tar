@@ -2441,8 +2441,13 @@ fn test_create_hard_links_and_check_links() {
     assert!(stdout.contains(" f2 link to f1\n"), "{stdout}");
     assert!(stdout.contains(" f3 link to f1\n"), "{stdout}");
 
-    // Roundtrip extraction recreates shared inode.
+    // Roundtrip extraction recreates shared inode, and extracting twice into
+    // the same directory replaces existing hard links without failing.
     at.mkdir("out");
+    new_ucmd!()
+        .args(&["-xf", "../all.tar"])
+        .current_dir(at.plus("out"))
+        .succeeds();
     new_ucmd!()
         .args(&["-xf", "../all.tar"])
         .current_dir(at.plus("out"))
@@ -2453,11 +2458,33 @@ fn test_create_hard_links_and_check_links() {
         std::fs::symlink_metadata(at.plus("out/f1")).unwrap().ino(),
         std::fs::symlink_metadata(at.plus("out/f2")).unwrap().ino()
     );
+
+    // Repeating the same path (`f1 f1`) neither emits a self-link nor hides
+    // the still-missing hard link `f2`.
+    new_ucmd!()
+        .args(&["-clf", "dup.tar", "f1", "f1"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stderr_is("tarapp: Missing links to 'f1'.\n");
+    let dup_listing = new_ucmd!()
+        .args(&["-tvf", "dup.tar"])
+        .current_dir(at.as_string())
+        .succeeds();
+    assert!(!dup_listing.stdout_str().contains("link to f1"));
+
+    at.mkdir("out_dup");
+    new_ucmd!()
+        .args(&["-xf", "../dup.tar"])
+        .current_dir(at.plus("out_dup"))
+        .succeeds();
+    assert_eq!(at.read("out_dup/f1"), "shared");
 }
 
 #[test]
 #[cfg(unix)]
 fn test_check_links_directories_symlinks_absolute_and_missing_operand() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
     let (at, mut ucmd) = at_and_ucmd!();
     at.mkdir_all("dir/sub");
     at.write("dir/a", "data");
@@ -2476,6 +2503,42 @@ fn test_check_links_directories_symlinks_absolute_and_missing_operand() {
         .succeeds()
         .no_stderr();
 
+    // Hard-linked symlinks are tracked and archived as hard links too.
+    symlink("target_name", at.plus("sym1")).unwrap();
+    std::fs::hard_link(at.plus("sym1"), at.plus("sym2")).unwrap();
+    new_ucmd!()
+        .args(&["-clf", "sym_one.tar", "sym1"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stderr_is("tarapp: Missing links to 'sym1'.\n");
+    new_ucmd!()
+        .args(&["-clf", "sym_both.tar", "sym1", "sym2"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_stderr();
+    let sym_listing = new_ucmd!()
+        .args(&["-tvf", "sym_both.tar"])
+        .current_dir(at.as_string())
+        .succeeds();
+    assert!(
+        sym_listing.stdout_str().contains("sym2 link to sym1"),
+        "{}",
+        sym_listing.stdout_str()
+    );
+    at.mkdir("out_sym");
+    new_ucmd!()
+        .args(&["-xf", "../sym_both.tar"])
+        .current_dir(at.plus("out_sym"))
+        .succeeds();
+    assert_eq!(
+        std::fs::symlink_metadata(at.plus("out_sym/sym1"))
+            .unwrap()
+            .ino(),
+        std::fs::symlink_metadata(at.plus("out_sym/sym2"))
+            .unwrap()
+            .ino()
+    );
+
     // Missing operand combined with missing link reports Missing links before PreviousErrors (exit 2).
     at.write("g1", "x");
     std::fs::hard_link(at.plus("g1"), at.plus("g2")).unwrap();
@@ -2492,7 +2555,9 @@ fn test_check_links_directories_symlinks_absolute_and_missing_operand() {
 
     // Absolute path without -P strips leading '/' and reports both removal warnings + stripped path.
     let abs_g1 = at.plus("g1");
-    let stripped = abs_g1.strip_prefix("/").unwrap().display().to_string();
+    let abs_g2 = at.plus("g2");
+    let stripped_g1 = abs_g1.strip_prefix("/").unwrap().display().to_string();
+    let stripped_g2 = abs_g2.strip_prefix("/").unwrap().display().to_string();
     new_ucmd!()
         .args(&["-clf", "abs.tar", &abs_g1.to_string_lossy()])
         .current_dir(at.as_string())
@@ -2500,10 +2565,11 @@ fn test_check_links_directories_symlinks_absolute_and_missing_operand() {
         .stderr_is(format!(
             "tar: Removing leading `/' from member names\n\
              tar: Removing leading `/' from hard link targets\n\
-             tarapp: Missing links to '{stripped}'.\n"
+             tarapp: Missing links to '{stripped_g1}'.\n"
         ));
 
-    // With -P, the leading '/' is kept.
+    // With -P, the leading '/' is kept for one link, and archiving both g1 and
+    // g2 with -P extracts cleanly (stripping leading '/' from both paths).
     new_ucmd!()
         .args(&["-cPlf", "abs_p.tar", &abs_g1.to_string_lossy()])
         .current_dir(at.as_string())
@@ -2512,4 +2578,31 @@ fn test_check_links_directories_symlinks_absolute_and_missing_operand() {
             "tarapp: Missing links to '{}'.\n",
             abs_g1.display()
         ));
+
+    new_ucmd!()
+        .args(&[
+            "-cPlf",
+            "abs_p_both.tar",
+            &abs_g1.to_string_lossy(),
+            &abs_g2.to_string_lossy(),
+        ])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_stderr();
+
+    at.mkdir("out_abs");
+    new_ucmd!()
+        .args(&["-xf", "../abs_p_both.tar"])
+        .current_dir(at.plus("out_abs"))
+        .succeeds()
+        .stderr_contains("tar: Removing leading `/' from member names")
+        .stderr_contains("tar: Removing leading `/' from hard link targets");
+    let ext_g1 = at.plus("out_abs").join(&stripped_g1);
+    let ext_g2 = at.plus("out_abs").join(&stripped_g2);
+    assert_eq!(std::fs::read_to_string(&ext_g1).unwrap(), "x");
+    assert_eq!(std::fs::read_to_string(&ext_g2).unwrap(), "x");
+    assert_eq!(
+        std::fs::symlink_metadata(&ext_g1).unwrap().ino(),
+        std::fs::symlink_metadata(&ext_g2).unwrap().ino()
+    );
 }

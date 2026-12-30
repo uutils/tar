@@ -251,12 +251,13 @@ fn append_entry<W: Write>(
 struct HardLinkEntry {
     name: PathBuf,
     remaining: u64,
+    seen_names: HashSet<PathBuf>,
 }
 
 #[cfg(unix)]
 struct HardLinkTracker {
-    entries: HashMap<(u64, u64), HardLinkEntry>,
-    order: Vec<(u64, u64)>,
+    entries: Vec<HardLinkEntry>,
+    index: HashMap<(u64, u64), usize>,
     warned_prefixes: HashSet<String>,
 }
 
@@ -264,8 +265,8 @@ struct HardLinkTracker {
 impl HardLinkTracker {
     fn new() -> Self {
         Self {
-            entries: HashMap::new(),
-            order: Vec::new(),
+            entries: Vec::new(),
+            index: HashMap::new(),
             warned_prefixes: HashSet::new(),
         }
     }
@@ -290,29 +291,35 @@ impl HardLinkTracker {
         }
 
         let key = (metadata.dev(), metadata.ino());
-        if let Some(entry) = self.entries.get_mut(&key) {
+        let normalized_name: PathBuf = name.components().collect();
+        if let Some(&idx) = self.index.get(&key) {
+            let entry = &mut self.entries[idx];
+            // Archiving the same path twice (e.g. `tar -cf a.tar f1 f1`) must
+            // neither emit a self-link nor hide another unarchived hard link.
+            if !entry.seen_names.insert(normalized_name) {
+                return Ok(None);
+            }
             entry.remaining = entry.remaining.saturating_sub(1);
             return Ok(Some(entry.name.clone()));
         }
 
-        self.entries.insert(
-            key,
-            HardLinkEntry {
-                name: name.to_path_buf(),
-                remaining: nlink - 1,
-            },
-        );
-        self.order.push(key);
+        let idx = self.entries.len();
+        let mut seen_names = HashSet::new();
+        seen_names.insert(normalized_name);
+        self.entries.push(HardLinkEntry {
+            name: name.to_path_buf(),
+            remaining: nlink - 1,
+            seen_names,
+        });
+        self.index.insert(key, idx);
         Ok(None)
     }
 
     fn missing_links(&self) -> Vec<PathBuf> {
-        self.order
+        self.entries
             .iter()
-            .filter_map(|key| {
-                let entry = self.entries.get(key)?;
-                (entry.remaining > 0).then(|| entry.name.clone())
-            })
+            .filter(|entry| entry.remaining > 0)
+            .map(|entry| entry.name.clone())
             .collect()
     }
 }

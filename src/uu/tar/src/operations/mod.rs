@@ -26,7 +26,6 @@ pub(crate) fn warn_removed_prefix(prefix: impl Display) -> io::Result<()> {
 
 /// The warning GNU tar gives when it strips a leading prefix (`/`, `../`)
 /// from a hard-link target.
-#[cfg(unix)]
 pub(crate) fn warn_removed_link_prefix(prefix: impl Display) -> io::Result<()> {
     writeln!(
         io::stderr(),

@@ -126,8 +126,10 @@ fn io_error_message(err: &io::Error) -> String {
     }
 }
 
-/// Reports an error that tar recovers from: the operation carries on, and has to
-/// end with [`finish_after_previous_errors`].
+/// Reports a diagnostic message to stderr while allowing the operation to
+/// continue. Recoverable errors (as opposed to warnings such as
+/// [`TarError::MissingLinks`]) must also end with
+/// [`finish_after_previous_errors`].
 pub fn report_recoverable(err: &TarError) -> Result<(), TarError> {
     writeln!(io::stderr(), "{}: {err}", uucore::util_name())?;
     Ok(())

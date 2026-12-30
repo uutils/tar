@@ -4,10 +4,9 @@
 // file that was distributed with this source code.
 
 use crate::compression::open_archive_reader;
-use crate::errors::{finish_after_previous_errors, io_error_message, report_recoverable, TarError};
+use crate::errors::{finish_after_previous_errors, report_recoverable, TarError};
 use crate::CompressionMode;
-use std::collections::{HashSet, VecDeque};
-use std::ffi::OsString;
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::io::{self, BufWriter, Write};
@@ -123,9 +122,10 @@ fn unpack_entry<R: Read>(
             Ok(true)
         }
         Err(err) => {
-            if let Some(failure) = classify_parent_failure(&path, &err) {
+            let is_dir_entry = is_directory_entry(entry);
+            if let Some(failure) = classify_extraction_failure(&path, is_dir_entry, &err) {
                 out.flush().map_err(TarError::Io)?;
-                report_extraction_failure(entry, &path, &failure)?;
+                report_extraction_failure(entry, &path, failure)?;
                 return Ok(true);
             }
             Err(TarError::CannotExtract { path, source: err }.into())
@@ -134,8 +134,12 @@ fn unpack_entry<R: Read>(
 }
 
 struct ExtractionFailure {
-    mkdir_failure: Option<(PathBuf, String)>,
-    member_reason: String,
+    mkdir_failure: Option<(PathBuf, io::Error)>,
+    member_error: io::Error,
+}
+
+fn is_directory_entry<R: Read>(entry: &Entry<R>) -> bool {
+    entry.header().entry_type() == EntryType::Directory || super::is_dump_dir(entry)
 }
 
 fn strip_leading_root(path: &Path) -> PathBuf {
@@ -144,15 +148,38 @@ fn strip_leading_root(path: &Path) -> PathBuf {
         .collect()
 }
 
-/// Diagnoses parent-path failures (dangling/escaping/looping symlinks,
-/// non-directory ancestors, or unwritable parents) so GNU-compatible
-/// recoverable diagnostics can be emitted and extraction can continue.
-fn classify_parent_failure(raw_path: &Path, err: &io::Error) -> Option<ExtractionFailure> {
-    let display_path = strip_leading_root(raw_path);
-    let parent = display_path.parent()?;
-    if parent.as_os_str().is_empty() || parent == Path::new(".") {
-        return None;
+/// Unwraps nested `tar::TarError` wrappers to recover the innermost OS
+/// `io::Error` (preserving raw errno on Unix, e.g. `EACCES` vs `EPERM`).
+fn root_io_error(err: &io::Error) -> io::Error {
+    let mut cur: &(dyn std::error::Error + 'static) = err;
+    let mut deepest: Option<&io::Error> = Some(err);
+    while let Some(source) = cur.source() {
+        if let Some(io_err) = source.downcast_ref::<io::Error>() {
+            deepest = Some(io_err);
+        }
+        cur = source;
     }
+    let io_err = deepest.unwrap_or(err);
+    if let Some(code) = io_err.raw_os_error() {
+        io::Error::from_raw_os_error(code)
+    } else {
+        io::Error::new(io_err.kind(), io_err.to_string())
+    }
+}
+
+/// Diagnoses recoverable filesystem failures (dangling/escaping/looping
+/// symlinks, non-directory ancestors, conflicting directory targets, or
+/// unwritable parents) so extraction can report them and continue.
+fn classify_extraction_failure(
+    raw_path: &Path,
+    is_dir_entry: bool,
+    err: &io::Error,
+) -> Option<ExtractionFailure> {
+    let display_path = strip_leading_root(raw_path);
+    let parent = display_path.parent();
+    let Some(parent) = parent.filter(|p| !p.as_os_str().is_empty() && *p != Path::new(".")) else {
+        return classify_top_level_failure(&display_path, is_dir_entry, err);
+    };
 
     let mut cursor = parent;
     let mut missing_descendant: Option<&Path> = None;
@@ -168,76 +195,124 @@ fn classify_parent_failure(raw_path: &Path, err: &io::Error) -> Option<Extractio
     };
 
     if sym_meta.file_type().is_symlink() {
-        return classify_symlink_ancestor(existing, missing_descendant, err);
+        return classify_symlink_ancestor(&display_path, existing, missing_descendant, err);
     }
 
     if !sym_meta.is_dir() {
+        let member_error = fs::symlink_metadata(&display_path)
+            .err()
+            .unwrap_or_else(|| root_io_error(err));
         return Some(ExtractionFailure {
             mkdir_failure: None,
-            member_reason: "Not a directory".to_string(),
+            member_error,
+        });
+    }
+
+    if !existing_inside_cwd(existing) {
+        return Some(ExtractionFailure {
+            mkdir_failure: None,
+            member_error: io::Error::new(err.kind(), err.to_string()),
         });
     }
 
     if err.kind() == io::ErrorKind::PermissionDenied {
-        return Some(permission_denied_failure(missing_descendant));
+        return Some(permission_denied_failure(
+            &display_path,
+            missing_descendant,
+            err,
+        ));
     }
 
     None
 }
 
+fn classify_top_level_failure(
+    display_path: &Path,
+    is_dir_entry: bool,
+    err: &io::Error,
+) -> Option<ExtractionFailure> {
+    if is_dir_entry
+        && err.kind() == io::ErrorKind::AlreadyExists
+        && fs::symlink_metadata(display_path).is_ok()
+    {
+        let member_error = fs::create_dir(display_path)
+            .err()
+            .unwrap_or_else(|| root_io_error(err));
+        return Some(ExtractionFailure {
+            mkdir_failure: None,
+            member_error,
+        });
+    }
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return Some(ExtractionFailure {
+            mkdir_failure: None,
+            member_error: root_io_error(err),
+        });
+    }
+    None
+}
+
 fn classify_symlink_ancestor(
+    display_path: &Path,
     existing: &Path,
     missing_descendant: Option<&Path>,
     err: &io::Error,
 ) -> Option<ExtractionFailure> {
     match fs::metadata(existing) {
         Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {
-            if symlink_escapes_root(existing) {
-                return Some(ExtractionFailure {
-                    mkdir_failure: None,
-                    member_reason: "Invalid cross-device link".to_string(),
-                });
-            }
-            let mkdir_failure = match missing_descendant {
-                Some(missing) => (
-                    missing.to_path_buf(),
-                    "No such file or directory".to_string(),
-                ),
-                None => (existing.to_path_buf(), "File exists".to_string()),
-            };
+            let target_dir = missing_descendant.unwrap_or(existing);
+            let mkdir_err = fs::create_dir(target_dir)
+                .err()
+                .unwrap_or_else(|| root_io_error(err));
             Some(ExtractionFailure {
-                mkdir_failure: Some(mkdir_failure),
-                member_reason: "No such file or directory".to_string(),
+                mkdir_failure: Some((target_dir.to_path_buf(), mkdir_err)),
+                member_error: meta_err,
             })
         }
         Err(meta_err) => Some(ExtractionFailure {
             mkdir_failure: None,
-            member_reason: io_error_message(&meta_err),
+            member_error: meta_err,
         }),
-        Ok(target_meta) if !target_meta.is_dir() => Some(ExtractionFailure {
-            mkdir_failure: None,
-            member_reason: "Not a directory".to_string(),
-        }),
+        Ok(target_meta) if !target_meta.is_dir() => {
+            let member_error = fs::symlink_metadata(display_path)
+                .err()
+                .unwrap_or_else(|| root_io_error(err));
+            Some(ExtractionFailure {
+                mkdir_failure: None,
+                member_error,
+            })
+        }
         Ok(_) if !existing_inside_cwd(existing) => Some(ExtractionFailure {
             mkdir_failure: None,
-            member_reason: "Invalid cross-device link".to_string(),
+            member_error: io::Error::new(err.kind(), err.to_string()),
         }),
-        Ok(_) if err.kind() == io::ErrorKind::PermissionDenied => {
-            Some(permission_denied_failure(missing_descendant))
-        }
+        Ok(_) if err.kind() == io::ErrorKind::PermissionDenied => Some(permission_denied_failure(
+            display_path,
+            missing_descendant,
+            err,
+        )),
         Ok(_) => None,
     }
 }
 
-fn permission_denied_failure(missing_descendant: Option<&Path>) -> ExtractionFailure {
+fn permission_denied_failure(
+    display_path: &Path,
+    missing_descendant: Option<&Path>,
+    err: &io::Error,
+) -> ExtractionFailure {
     match missing_descendant {
-        Some(missing) => ExtractionFailure {
-            mkdir_failure: Some((missing.to_path_buf(), "Permission denied".to_string())),
-            member_reason: "No such file or directory".to_string(),
-        },
+        Some(missing) => {
+            let member_error = fs::symlink_metadata(display_path)
+                .err()
+                .unwrap_or_else(|| root_io_error(err));
+            ExtractionFailure {
+                mkdir_failure: Some((missing.to_path_buf(), root_io_error(err))),
+                member_error,
+            }
+        }
         None => ExtractionFailure {
             mkdir_failure: None,
-            member_reason: "Permission denied".to_string(),
+            member_error: root_io_error(err),
         },
     }
 }
@@ -252,96 +327,45 @@ fn existing_inside_cwd(path: &Path) -> bool {
     canon_path.starts_with(&canon_cwd)
 }
 
-/// Returns `true` if resolving the symlink chain at `path` leaves the current
-/// working directory via an absolute target or `..` ascending above `.`.
-fn symlink_escapes_root(path: &Path) -> bool {
-    let mut pending: VecDeque<OsString> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(part) => Some(part.to_os_string()),
-            _ => None,
-        })
-        .collect();
-    let mut resolved: Vec<OsString> = Vec::new();
-    let mut hops = 0usize;
-
-    while let Some(part) = pending.pop_front() {
-        resolved.push(part);
-        let candidate: PathBuf = resolved.iter().collect();
-        if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
-            hops += 1;
-            if hops > 40 {
-                return false;
-            }
-            let Ok(target) = fs::read_link(&candidate) else {
-                return false;
-            };
-            resolved.pop();
-            let mut target_parts = Vec::new();
-            for comp in target.components() {
-                match comp {
-                    Component::Prefix(_) | Component::RootDir => return true,
-                    Component::CurDir => {}
-                    Component::ParentDir => {
-                        if target_parts.pop().is_none() && resolved.pop().is_none() {
-                            return true;
-                        }
-                    }
-                    Component::Normal(p) => target_parts.push(p.to_os_string()),
-                }
-            }
-            for p in target_parts.into_iter().rev() {
-                pending.push_front(p);
-            }
-        }
-    }
-    false
+fn entry_link_target<R: Read>(entry: &Entry<R>) -> PathBuf {
+    entry
+        .link_name()
+        .ok()
+        .flatten()
+        .map_or_else(PathBuf::new, std::borrow::Cow::into_owned)
 }
 
 fn report_extraction_failure<R: Read>(
     entry: &Entry<R>,
     raw_path: &Path,
-    failure: &ExtractionFailure,
+    failure: ExtractionFailure,
 ) -> Result<(), TarError> {
-    if let Some((dir, reason)) = &failure.mkdir_failure {
-        report_recoverable(&TarError::CannotMkdir {
-            path: dir.clone(),
-            reason: reason.clone(),
-        })?;
+    if let Some((dir, source)) = failure.mkdir_failure {
+        report_recoverable(&TarError::CannotMkdir { path: dir, source })?;
     }
     let display_path = strip_leading_root(raw_path);
     let entry_type = entry.header().entry_type();
-    let member_err = if entry_type == EntryType::Directory || super::is_dump_dir(entry) {
+    let member_err = if is_directory_entry(entry) {
         TarError::CannotMkdir {
             path: display_path,
-            reason: failure.member_reason.clone(),
+            source: failure.member_error,
         }
     } else if entry_type == EntryType::Symlink {
-        let target = entry
-            .link_name()
-            .ok()
-            .flatten()
-            .map_or_else(PathBuf::new, std::borrow::Cow::into_owned);
         TarError::CannotCreateSymlink {
             path: display_path,
-            target,
-            reason: failure.member_reason.clone(),
+            target: entry_link_target(entry),
+            source: failure.member_error,
         }
     } else if entry_type == EntryType::Link {
-        let target = entry
-            .link_name()
-            .ok()
-            .flatten()
-            .map_or_else(PathBuf::new, std::borrow::Cow::into_owned);
         TarError::CannotCreateHardLink {
             path: display_path,
-            target,
-            reason: failure.member_reason.clone(),
+            target: entry_link_target(entry),
+            source: failure.member_error,
         }
     } else {
         TarError::CannotOpen {
             path: display_path,
-            reason: failure.member_reason.clone(),
+            source: failure.member_error,
         }
     };
     report_recoverable(&member_err)

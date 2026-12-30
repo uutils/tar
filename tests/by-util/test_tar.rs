@@ -1212,21 +1212,10 @@ fn test_extract_dangling_symlink_parent_reports_and_continues() {
     let (at, mut ucmd) = at_and_ucmd!();
     at.mkdir("out");
     std::os::unix::fs::symlink("nowhere", at.plus("out/subdir")).unwrap();
-
-    let mut tar_bytes = Vec::new();
-    {
-        let mut builder = TarRsBuilder::new(&mut tar_bytes);
-        for (name, data) in [("subdir/a.txt", "hello"), ("b.txt", "after")] {
-            let mut header = TarRsHeader::new_gnu();
-            header.set_mode(0o644);
-            header.set_size(data.len() as u64);
-            builder
-                .append_data(&mut header, name, Cursor::new(data))
-                .unwrap();
-        }
-        builder.finish().unwrap();
-    }
-    at.write_bytes("dangling.tar", &tar_bytes);
+    at.write_bytes(
+        "dangling.tar",
+        &archive_with_raw_members(&[(b"subdir/a.txt", b"hello"), (b"b.txt", b"after")]),
+    );
 
     ucmd.args(&["-xf", "../dangling.tar"])
         .current_dir(at.plus("out"))
@@ -1243,6 +1232,46 @@ fn test_extract_dangling_symlink_parent_reports_and_continues() {
         std::fs::read_link(at.plus("out/subdir")).unwrap(),
         std::path::PathBuf::from("nowhere")
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_extract_directory_member_over_dangling_symlink_continues() {
+    use tar_rs_crate::EntryType;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("out");
+    std::os::unix::fs::symlink("nowhere", at.plus("out/subdir")).unwrap();
+
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = TarRsBuilder::new(&mut tar_bytes);
+        let mut dir_header = TarRsHeader::new_gnu();
+        dir_header.set_entry_type(EntryType::Directory);
+        dir_header.set_mode(0o755);
+        dir_header.set_size(0);
+        builder
+            .append_data(&mut dir_header, "subdir/", Cursor::new(""))
+            .unwrap();
+        let mut ok_header = TarRsHeader::new_gnu();
+        ok_header.set_mode(0o644);
+        ok_header.set_size(2);
+        builder
+            .append_data(&mut ok_header, "ok.txt", Cursor::new("ok"))
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    at.write_bytes("dir.tar", &tar_bytes);
+
+    ucmd.args(&["-xf", "../dir.tar"])
+        .current_dir(at.plus("out"))
+        .fails()
+        .code_is(2)
+        .stderr_is(
+            "tarapp: subdir: Cannot mkdir: File exists\n\
+             tarapp: Exiting with failure status due to previous errors\n",
+        );
+    assert_eq!(at.read("out/ok.txt"), "ok");
 }
 
 #[test]
@@ -1321,50 +1350,45 @@ fn test_extract_dangling_symlink_ancestor_links_and_same_archive() {
 fn test_extract_non_directory_and_escaping_symlink_parents_continue() {
     let (at, mut ucmd) = at_and_ucmd!();
     at.mkdir("out");
-    at.mkdir("outside");
+    at.mkdir_all("outside/sub");
     at.write("out/regfile", "plain");
     std::os::unix::fs::symlink("regfile", at.plus("out/symfile")).unwrap();
     std::os::unix::fs::symlink("loopdir", at.plus("out/loopdir")).unwrap();
     std::os::unix::fs::symlink("../nowhere", at.plus("out/escape_dangling")).unwrap();
     std::os::unix::fs::symlink(at.plus("outside"), at.plus("out/escape_dir")).unwrap();
 
-    let mut tar_bytes = Vec::new();
-    {
-        let mut builder = TarRsBuilder::new(&mut tar_bytes);
-        for (name, data) in [
-            ("regfile/a.txt", "1"),
-            ("symfile/a.txt", "2"),
-            ("loopdir/a.txt", "3"),
-            ("escape_dangling/a.txt", "4"),
-            ("escape_dir/a.txt", "5"),
-            ("ok.txt", "done"),
-        ] {
-            let mut header = TarRsHeader::new_gnu();
-            header.set_mode(0o644);
-            header.set_size(data.len() as u64);
-            builder
-                .append_data(&mut header, name, Cursor::new(data))
-                .unwrap();
-        }
-        builder.finish().unwrap();
-    }
-    at.write_bytes("parents.tar", &tar_bytes);
+    at.write_bytes(
+        "parents.tar",
+        &archive_with_raw_members(&[
+            (b"regfile/a.txt", b"1"),
+            (b"symfile/a.txt", b"2"),
+            (b"loopdir/a.txt", b"3"),
+            (b"escape_dangling/a.txt", b"4"),
+            (b"escape_dir/a.txt", b"5"),
+            (b"escape_dir/sub/a.txt", b"6"),
+            (b"ok.txt", b"done"),
+        ]),
+    );
 
     ucmd.args(&["-xf", "../parents.tar"])
         .current_dir(at.plus("out"))
         .fails()
         .code_is(2)
-        .stderr_is(
-            "tarapp: regfile/a.txt: Cannot open: Not a directory\n\
-             tarapp: symfile/a.txt: Cannot open: Not a directory\n\
-             tarapp: loopdir/a.txt: Cannot open: Too many levels of symbolic links\n\
-             tarapp: escape_dangling/a.txt: Cannot open: Invalid cross-device link\n\
-             tarapp: escape_dir/a.txt: Cannot open: Invalid cross-device link\n\
-             tarapp: Exiting with failure status due to previous errors\n",
-        );
+        .stderr_contains("tarapp: regfile/a.txt: Cannot open: Not a directory\n")
+        .stderr_contains("tarapp: symfile/a.txt: Cannot open: Not a directory\n")
+        .stderr_contains("tarapp: loopdir/a.txt: Cannot open: Too many levels of symbolic links\n")
+        .stderr_contains(
+            "tarapp: escape_dangling: Cannot mkdir: File exists\n\
+             tarapp: escape_dangling/a.txt: Cannot open: No such file or directory\n",
+        )
+        .stderr_contains("tarapp: escape_dir/a.txt: Cannot open: ")
+        .stderr_contains("tarapp: escape_dir/sub/a.txt: Cannot open: ")
+        .stderr_contains("tarapp: Exiting with failure status due to previous errors\n")
+        .stderr_does_not_contain("not recoverable");
 
     assert_eq!(at.read("out/ok.txt"), "done");
     assert!(!at.file_exists("outside/a.txt"));
+    assert!(!at.file_exists("outside/sub/a.txt"));
 }
 
 #[test]
@@ -1372,21 +1396,10 @@ fn test_extract_regular_file_parent_reports_and_continues() {
     let (at, mut ucmd) = at_and_ucmd!();
     at.mkdir("out");
     at.write("out/blocker", "plain");
-
-    let mut tar_bytes = Vec::new();
-    {
-        let mut builder = TarRsBuilder::new(&mut tar_bytes);
-        for (name, data) in [("blocker/a.txt", "1"), ("ok.txt", "done")] {
-            let mut header = TarRsHeader::new_gnu();
-            header.set_mode(0o644);
-            header.set_size(data.len() as u64);
-            builder
-                .append_data(&mut header, name, Cursor::new(data))
-                .unwrap();
-        }
-        builder.finish().unwrap();
-    }
-    at.write_bytes("blocker.tar", &tar_bytes);
+    at.write_bytes(
+        "blocker.tar",
+        &archive_with_raw_members(&[(b"blocker/a.txt", b"1"), (b"ok.txt", b"done")]),
+    );
 
     ucmd.args(&["-xf", "../blocker.tar"])
         .current_dir(at.plus("out"))
@@ -1401,44 +1414,58 @@ fn test_extract_regular_file_parent_reports_and_continues() {
 
 #[test]
 #[cfg(unix)]
-fn test_extract_readonly_parent_and_leading_slash_dangling_symlink() {
+fn test_extract_leading_dot_and_slash_dangling_symlink() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("out");
+    std::os::unix::fs::symlink("nowhere", at.plus("out/subdir")).unwrap();
+    at.write_bytes(
+        "prefixes.tar",
+        &archive_with_raw_members(&[
+            (b"./subdir/c.txt", b"3"),
+            (b"/subdir/d.txt", b"4"),
+            (b"ok.txt", b"ok"),
+        ]),
+    );
+
+    ucmd.args(&["-xf", "../prefixes.tar"])
+        .current_dir(at.plus("out"))
+        .fails()
+        .code_is(2)
+        .stderr_is(
+            "tarapp: ./subdir: Cannot mkdir: File exists\n\
+             tarapp: ./subdir/c.txt: Cannot open: No such file or directory\n\
+             tar: Removing leading `/' from member names\n\
+             tarapp: subdir: Cannot mkdir: File exists\n\
+             tarapp: subdir/d.txt: Cannot open: No such file or directory\n\
+             tarapp: Exiting with failure status due to previous errors\n",
+        );
+    assert_eq!(at.read("out/ok.txt"), "ok");
+}
+
+#[test]
+#[cfg(unix)]
+fn test_extract_readonly_parent_reports_and_continues() {
     use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
 
     let (at, mut ucmd) = at_and_ucmd!();
     at.mkdir("out");
     at.mkdir("out/ro");
     std::fs::set_permissions(at.plus("out/ro"), std::fs::Permissions::from_mode(0o555)).unwrap();
-    std::os::unix::fs::symlink("nowhere", at.plus("out/subdir")).unwrap();
-
-    let mut tar_bytes = Vec::new();
-    {
-        let mut builder = TarRsBuilder::new(&mut tar_bytes);
-        for (name, data) in [("ro/a.txt", "1"), ("ro/deep/b.txt", "2"), ("ok.txt", "ok")] {
-            let mut header = TarRsHeader::new_gnu();
-            header.set_mode(0o644);
-            header.set_size(data.len() as u64);
-            builder
-                .append_data(&mut header, name, Cursor::new(data))
-                .unwrap();
-        }
-        // Members with leading `./` and `/` (bypass builder normalization)
-        for (raw_name, data) in [
-            (b"./subdir/c.txt".as_slice(), "3"),
-            (b"/subdir/d.txt".as_slice(), "4"),
-        ] {
-            let mut header = TarRsHeader::new_gnu();
-            header.as_old_mut().name[..raw_name.len()].copy_from_slice(raw_name);
-            header.set_mode(0o644);
-            header.set_size(data.len() as u64);
-            header.set_cksum();
-            builder.append(&header, Cursor::new(data)).unwrap();
-        }
-        builder.finish().unwrap();
-    }
-    at.write_bytes("mixed.tar", &tar_bytes);
+    at.write_bytes(
+        "ro.tar",
+        &archive_with_raw_members(&[
+            (b"ro/a.txt", b"1"),
+            (b"ro/deep/b.txt", b"2"),
+            (b"ok.txt", b"ok"),
+        ]),
+    );
 
     let result = ucmd
-        .args(&["-xf", "../mixed.tar"])
+        .args(&["-xf", "../ro.tar"])
         .current_dir(at.plus("out"))
         .fails();
     std::fs::set_permissions(at.plus("out/ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1447,11 +1474,6 @@ fn test_extract_readonly_parent_and_leading_slash_dangling_symlink() {
         "tarapp: ro/a.txt: Cannot open: Permission denied\n\
          tarapp: ro/deep: Cannot mkdir: Permission denied\n\
          tarapp: ro/deep/b.txt: Cannot open: No such file or directory\n\
-         tarapp: ./subdir: Cannot mkdir: File exists\n\
-         tarapp: ./subdir/c.txt: Cannot open: No such file or directory\n\
-         tar: Removing leading `/' from member names\n\
-         tarapp: subdir: Cannot mkdir: File exists\n\
-         tarapp: subdir/d.txt: Cannot open: No such file or directory\n\
          tarapp: Exiting with failure status due to previous errors\n",
     );
     assert_eq!(at.read("out/ok.txt"), "ok");

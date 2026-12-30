@@ -50,6 +50,10 @@ fn test_keystring_rejects_invalid_chars() {
 fn test_keystring_accepts_gzip_modifier() {
     assert!(is_posix_keystring("czf"));
     assert!(is_posix_keystring("zcf"));
+}
+
+#[test]
+fn test_keystring_accepts_dereference_modifier() {
     assert!(is_posix_keystring("chf"));
     assert!(is_posix_keystring("hcf"));
 }

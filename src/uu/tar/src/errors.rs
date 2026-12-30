@@ -40,6 +40,10 @@ pub enum TarError {
     #[error("{path}: Cannot stat: {}", io_error_message(.source))]
     CannotStat { path: PathBuf, source: io::Error },
 
+    /// A directory symlink cycle was encountered while dereferencing
+    #[error("{path}: Cannot stat: Too many levels of symbolic links")]
+    TooManySymlinkLevels { path: PathBuf },
+
     /// Permission denied when accessing file
     #[error("{path}: Cannot open: Permission denied")]
     PermissionDenied { path: PathBuf },

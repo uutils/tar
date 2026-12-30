@@ -45,9 +45,9 @@ struct ArchiveState<W: Write, S: Write> {
     /// Records the first archived path for each `(dev, ino)` regular file when
     /// dereferencing symlinks, so subsequent references become hard links.
     seen_inodes: HashMap<(u64, u64), PathBuf>,
-    /// Active ancestor directory `(dev, ino)` stack while traversing with
-    /// `--dereference`, preventing infinite recursion on symlink cycles.
-    ancestors: Vec<(u64, u64)>,
+    /// Active ancestor directories while traversing with `--dereference`,
+    /// preventing infinite recursion on symlink cycles.
+    ancestors: Vec<DirId>,
     had_recoverable_error: bool,
 }
 
@@ -101,12 +101,10 @@ pub fn create_archive(
         let metadata = match read_metadata(path, dereference) {
             Ok(metadata) => metadata,
             Err(source) => {
-                state.status_output.flush().map_err(TarError::Io)?;
-                report_recoverable(&TarError::CannotStat {
+                state.report_recoverable_error(&TarError::CannotStat {
                     path: path.to_path_buf(),
                     source,
                 })?;
-                state.had_recoverable_error = true;
                 continue;
             }
         };
@@ -175,6 +173,13 @@ impl<W: Write, S: Write> ArchiveState<W, S> {
         self.status_output.flush()?;
         Ok(())
     }
+
+    fn report_recoverable_error(&mut self, err: &TarError) -> Result<(), TarError> {
+        self.status_output.flush()?;
+        report_recoverable(err)?;
+        self.had_recoverable_error = true;
+        Ok(())
+    }
 }
 
 fn read_metadata(path: &Path, dereference: bool) -> io::Result<Metadata> {
@@ -184,6 +189,12 @@ fn read_metadata(path: &Path, dereference: bool) -> io::Result<Metadata> {
         fs::symlink_metadata(path)
     }
 }
+
+#[cfg(unix)]
+type DirId = (u64, u64);
+
+#[cfg(not(unix))]
+type DirId = PathBuf;
 
 #[cfg(unix)]
 fn file_id(metadata: &Metadata) -> Option<(u64, u64)> {
@@ -196,6 +207,16 @@ fn file_id(_metadata: &Metadata) -> Option<(u64, u64)> {
     None
 }
 
+#[cfg(unix)]
+fn dir_id(_path: &Path, metadata: &Metadata) -> Option<DirId> {
+    file_id(metadata)
+}
+
+#[cfg(not(unix))]
+fn dir_id(path: &Path, _metadata: &Metadata) -> Option<DirId> {
+    fs::canonicalize(path).ok()
+}
+
 /// Recursively adds `dir` and everything below it, keeping `root` -> `root_name`
 /// mapping while guarding against directory symlink cycles when dereferencing.
 fn append_dir_recursive<W: Write, S: Write>(
@@ -205,32 +226,26 @@ fn append_dir_recursive<W: Write, S: Write>(
     root_name: &Path,
     metadata: &Metadata,
 ) -> Result<(), TarError> {
-    let dir_id = if state.dereference {
-        file_id(metadata)
+    let current_dir_id = if state.dereference {
+        dir_id(dir, metadata)
     } else {
         None
     };
 
-    if let Some(id) = dir_id {
+    if let Some(id) = current_dir_id {
         if state.ancestors.contains(&id) {
-            state.status_output.flush()?;
-            report_recoverable(&TarError::CannotStat {
+            state.report_recoverable_error(&TarError::TooManySymlinkLevels {
                 path: dir.to_path_buf(),
-                source: io::Error::other("Too many levels of symbolic links"),
             })?;
-            state.had_recoverable_error = true;
             return Ok(());
         }
         state.ancestors.push(id);
-    }
-
-    let result = append_dir_contents(state, root, dir, root_name, metadata);
-
-    if dir_id.is_some() {
+        let result = append_dir_contents(state, root, dir, root_name, metadata);
         state.ancestors.pop();
+        return result;
     }
 
-    result
+    append_dir_contents(state, root, dir, root_name, metadata)
 }
 
 fn append_dir_contents<W: Write, S: Write>(
@@ -247,20 +262,24 @@ fn append_dir_contents<W: Write, S: Write>(
         append_entry(state, dir, &entry_name, metadata)?;
     }
 
-    for child in fs::read_dir(dir)? {
-        let child_path = child?.path();
+    // Collect entries before descending so the directory descriptor is closed
+    // before recursing into subdirectories.
+    let children: Vec<PathBuf> = fs::read_dir(dir)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<io::Result<_>>()?;
+
+    for child_path in children {
         let child_meta = match read_metadata(&child_path, state.dereference) {
             Ok(meta) => meta,
             Err(source) => {
-                state.status_output.flush()?;
                 if source.kind() == io::ErrorKind::NotFound {
+                    state.status_output.flush()?;
                     report_file_change(&TarError::FileRemoved { path: child_path })?;
                 } else {
-                    report_recoverable(&TarError::CannotStat {
+                    state.report_recoverable_error(&TarError::CannotStat {
                         path: child_path,
                         source,
                     })?;
-                    state.had_recoverable_error = true;
                 }
                 continue;
             }
@@ -287,19 +306,19 @@ fn append_entry<W: Write, S: Write>(
 ) -> Result<(), TarError> {
     let file_type = metadata.file_type();
     if file_type.is_file() {
-        if let Some(id) = state.dereference.then(|| file_id(metadata)).flatten() {
-            if let Some(target) = state.seen_inodes.get(&id) {
-                let mut header = entry_header(metadata)?;
-                header.set_entry_type(EntryType::Link);
-                header.set_size(0);
-                state.builder.append_link(&mut header, name, target)?;
-                return Ok(());
-            }
-            append_file(&mut state.builder, src, name)?;
-            state.seen_inodes.insert(id, name.to_path_buf());
+        let id = state.dereference.then(|| file_id(metadata)).flatten();
+        if let Some(target) = id.and_then(|id| state.seen_inodes.get(&id)) {
+            let mut header = entry_header(metadata)?;
+            header.set_entry_type(EntryType::Link);
+            header.set_size(0);
+            state.builder.append_link(&mut header, name, target)?;
             return Ok(());
         }
-        return append_file(&mut state.builder, src, name);
+        append_file(&mut state.builder, src, name)?;
+        if let Some(id) = id {
+            state.seen_inodes.insert(id, name.to_path_buf());
+        }
+        return Ok(());
     }
     let mut header = entry_header(metadata)?;
     if file_type.is_dir() {

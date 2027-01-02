@@ -31,7 +31,14 @@ fn test_extract_archive_with_zstd() {
 
     let _guard = crate::operations::TestDirGuard::enter(tempdir.path());
     let input = fs::File::open(&archive_path).unwrap();
-    let result = extract_archive(input, true, CompressionMode::Zstd);
+    let result = extract_archive(
+        input,
+        &ExtractOptions {
+            verbose: true,
+            compression: CompressionMode::Zstd,
+            one_top_level: None,
+        },
+    );
 
     result.unwrap();
     assert_eq!(

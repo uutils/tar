@@ -122,6 +122,85 @@ fn usage_error(code: i32, msg: impl Into<String>) -> Box<dyn uucore::error::UErr
     uucore::error::USimpleError::new(code, msg)
 }
 
+/// Strips one recognized compressed-tar or compression+`.tar` suffix from a
+/// byte slice, returning `None` when no known suffix matches or the resulting
+/// stem is empty.
+fn strip_archive_suffix_bytes(name: &[u8]) -> Option<&[u8]> {
+    const SHORTHAND: &[&[u8]] = &[
+        b".tgz", b".taz", b".taZ", b".tbz", b".tbz2", b".tz2", b".txz", b".tzst", b".tlz",
+    ];
+    const COMPRESSED: &[&[u8]] = &[
+        b".gz", b".bz2", b".xz", b".zst", b".Z", b".lz", b".lzma", b".lzo",
+    ];
+
+    let stem = if let Some(rest) = SHORTHAND.iter().find_map(|s| name.strip_suffix(*s)) {
+        rest
+    } else if let Some(rest) = COMPRESSED.iter().find_map(|s| name.strip_suffix(*s)) {
+        rest.strip_suffix(b".tar").unwrap_or(rest)
+    } else {
+        name.strip_suffix(b".tar")?
+    };
+
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem)
+    }
+}
+
+/// Deduces the `--one-top-level` directory name from the archive path's base
+/// name by stripping one known tar/compression suffix, like GNU tar.
+fn deduce_top_level_dir(archive_path: &Path) -> Option<PathBuf> {
+    if archive_path == Path::new("-") {
+        return None;
+    }
+    let file_name = archive_path.file_name()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let stem = strip_archive_suffix_bytes(file_name.as_bytes())?;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(stem.to_vec())))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = file_name.to_str()?;
+        let stem = strip_archive_suffix_bytes(text.as_bytes())?;
+        Some(PathBuf::from(std::str::from_utf8(stem).ok()?))
+    }
+}
+
+/// Returns `None` when a `--one-top-level=DIR` value refers to the current
+/// directory (`.` or empty).
+fn normalize_top_level_dir(dir: &Path) -> Option<PathBuf> {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        None
+    } else {
+        Some(dir.to_path_buf())
+    }
+}
+
+/// Resolves `--one-top-level[=DIR]`. When passed without `=DIR`, deduces the
+/// directory name from `-f ARCHIVE` and fails with exit code 2 if it cannot.
+fn resolve_one_top_level(matches: &ArgMatches) -> UResult<Option<PathBuf>> {
+    if matches.value_source("one-top-level").is_none() {
+        return Ok(None);
+    }
+
+    if let Some(explicit) = matches.get_one::<PathBuf>("one-top-level") {
+        return Ok(normalize_top_level_dir(explicit));
+    }
+
+    let archive_path = matches.get_one::<PathBuf>("file");
+    let deduced = archive_path.and_then(|path| deduce_top_level_dir(path));
+    match deduced {
+        Some(dir) => Ok(normalize_top_level_dir(&dir)),
+        None => Err(usage_error(
+            2,
+            "Cannot deduce top-level directory name; please set it explicitly with --one-top-level=DIR",
+        )),
+    }
+}
+
 #[uucore::main]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     // Collect args - the test framework may add util_name as args[1], so skip it if present
@@ -176,6 +255,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let verbose = matches.get_flag("verbose");
     let allow_absolute = matches.get_flag("absolute-names");
     let recursive = !matches.get_flag("no-recursion");
+    let one_top_level = resolve_one_top_level(&matches)?;
     let explicit_compression = if matches.get_flag("gzip") {
         Some(CompressionMode::Gzip)
     } else if matches.get_flag("zstd") {
@@ -190,13 +270,17 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             uucore::error::USimpleError::new(64, "option requires an argument -- 'f'")
         })?;
 
-        let compression = explicit_compression.unwrap_or(CompressionMode::Auto);
+        let options = operations::extract::ExtractOptions {
+            verbose,
+            compression: explicit_compression.unwrap_or(CompressionMode::Auto),
+            one_top_level: one_top_level.as_deref(),
+        };
         return if archive_path == Path::new("-") {
-            operations::extract::extract_archive(io::stdin(), verbose, compression)
+            operations::extract::extract_archive(io::stdin(), &options)
         } else {
             let file =
                 File::open(archive_path).map_err(|e| TarError::from_io_error(e, archive_path))?;
-            operations::extract::extract_archive(file, verbose, compression)
+            operations::extract::extract_archive(file, &options)
         };
     }
 
@@ -320,45 +404,62 @@ pub fn uu_app() -> Command {
         .override_usage(format_usage(USAGE))
         .infer_long_args(true)
         .disable_help_flag(true)
-        .args([
-            // Main operation modes
-            arg!(-c --create "Create a new archive").conflicts_with_all(["extract", "list"]),
-            // arg!(-d --diff "Find differences between archive and file system").alias("compare"),
-            // arg!(-r --append "Append files to end of archive"),
-            arg!(-t --list "List contents of archive").conflicts_with_all(["create", "extract"]),
-            // arg!(-u --update "Only append files newer than copy in archive"),
+        // Main operation modes
+        .arg(arg!(-c --create "Create a new archive").conflicts_with_all(["extract", "list"]))
+        // .arg(arg!(-d --diff "Find differences between archive and file system").alias("compare"))
+        // .arg(arg!(-r --append "Append files to end of archive"))
+        .arg(arg!(-t --list "List contents of archive").conflicts_with_all(["create", "extract"]))
+        // .arg(arg!(-u --update "Only append files newer than copy in archive"))
+        .arg(
             arg!(-x --extract "Extract files from archive")
                 .alias("get")
                 .conflicts_with_all(["create", "list"]),
-            // Archive file
+        )
+        // Archive file
+        .arg(
             arg!(-f --file <ARCHIVE> "Use archive file or device ARCHIVE")
                 .value_parser(path_value_parser()),
-            arg!(
-                -P --"absolute-names"
-                "Don't strip leading '/'s from file names"
-            ),
-            // Compression options
-            arg!(-z --gzip "Filter through gzip").conflicts_with("zstd"),
-            // arg!(-j --bzip2 "Filter through bzip2"),
-            // arg!(-J --xz "Filter through xz"),
-            arg!(--zstd "Filter through zstd").conflicts_with("gzip"),
-            // Common options
-            arg!(-v --verbose "Verbosely list files processed"),
-            arg!(--"no-recursion" "Avoid descending automatically in directories"),
-            // Member selection for -x/-t is not supported yet, so refuse it there.
+        )
+        .arg(arg!(
+            -P --"absolute-names"
+            "Don't strip leading '/'s from file names"
+        ))
+        // Compression options
+        .arg(arg!(-z --gzip "Filter through gzip").conflicts_with("zstd"))
+        // .arg(arg!(-j --bzip2 "Filter through bzip2"))
+        // .arg(arg!(-J --xz "Filter through xz"))
+        .arg(arg!(--zstd "Filter through zstd").conflicts_with("gzip"))
+        // Common options
+        .arg(arg!(-v --verbose "Verbosely list files processed"))
+        .arg(arg!(--"no-recursion" "Avoid descending automatically in directories"))
+        .arg(
+            clap::Arg::new("one-top-level")
+                .long("one-top-level")
+                .value_name("DIR")
+                .help("Extract all files into DIR, or a directory named after the archive")
+                .num_args(0..=1)
+                .require_equals(true)
+                .overrides_with("one-top-level")
+                .conflicts_with("absolute-names")
+                .value_parser(path_value_parser()),
+        )
+        // Member selection for -x/-t is not supported yet, so refuse it there.
+        .arg(
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")
                 .conflicts_with_all(["extract", "list"])
                 .action(ArgAction::Append)
                 .value_parser(clap::value_parser!(PathBuf)),
-            // arg!(-h --dereference "Follow symlinks"),
-            // arg!(-p --"preserve-permissions" "Extract information about file permissions"),
-            // Help
-            arg!(--help "Print help information").action(ArgAction::Help),
-            // Files to process
+        )
+        // .arg(arg!(-h --dereference "Follow symlinks"))
+        // .arg(arg!(-p --"preserve-permissions" "Extract information about file permissions"))
+        // Help
+        .arg(arg!(--help "Print help information").action(ArgAction::Help))
+        // Files to process
+        .arg(
             arg!([files]... "Files to archive or extract")
                 .action(ArgAction::Append)
                 .value_parser(path_value_parser()),
-        ])
+        )
 }
 
 #[cfg(test)]

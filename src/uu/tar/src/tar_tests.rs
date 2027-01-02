@@ -162,3 +162,17 @@ fn test_uumain_dispatches_zstd_create_list_extract() {
         "hello"
     );
 }
+
+// --- check_warning_keyword ---
+
+#[test]
+fn test_warning_keywords_accepted_with_and_without_no() {
+    for keyword in WARNING_KEYWORDS {
+        assert!(check_warning_keyword(keyword).is_ok(), "{keyword}");
+        assert!(
+            check_warning_keyword(&format!("no-{keyword}")).is_ok(),
+            "no-{keyword}"
+        );
+    }
+    assert!(check_warning_keyword("none").is_ok());
+}

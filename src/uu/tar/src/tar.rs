@@ -9,6 +9,7 @@ pub mod operations;
 
 use crate::errors::TarError;
 use clap::{arg, crate_version, ArgAction, ArgMatches, Command};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -173,6 +174,12 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         }
     };
 
+    if let Some(keywords) = matches.get_many::<OsString>("warning") {
+        for keyword in keywords {
+            check_warning_keyword(&keyword.to_string_lossy())?;
+        }
+    }
+
     let verbose = matches.get_flag("verbose");
     let allow_absolute = matches.get_flag("absolute-names");
     let recursive = !matches.get_flag("no-recursion");
@@ -265,6 +272,62 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     ))
 }
 
+/// The `--warning` keywords, in GNU tar's order. `none` is valid but not listed.
+const WARNING_KEYWORDS: [&str; 27] = [
+    "all",
+    "alone-zero-block",
+    "bad-dumpdir",
+    "cachedir",
+    "contiguous-cast",
+    "file-changed",
+    "file-ignored",
+    "file-removed",
+    "file-shrank",
+    "file-unchanged",
+    "filename-with-nuls",
+    "ignore-archive",
+    "ignore-newer",
+    "new-directory",
+    "rename-directory",
+    "symlink-cast",
+    "timestamp",
+    "unknown-cast",
+    "unknown-keyword",
+    "xdev",
+    "decompress-program",
+    "existing-file",
+    "xattr-write",
+    "record-size",
+    "failed-read",
+    "missing-zero-blocks",
+    "verbose",
+];
+
+/// Checks a `--warning` value; a valid one has no effect yet.
+fn check_warning_keyword(value: &str) -> UResult<()> {
+    if value == "none" {
+        return Ok(());
+    }
+    let keyword = value.strip_prefix("no-").unwrap_or(value);
+    if WARNING_KEYWORDS.contains(&keyword) {
+        return Ok(());
+    }
+    let problem = match WARNING_KEYWORDS
+        .iter()
+        .filter(|candidate| candidate.starts_with(keyword))
+        .count()
+    {
+        1 => return Ok(()),
+        0 => "invalid",
+        _ => "ambiguous",
+    };
+    let mut msg = format!("{problem} argument '{keyword}' for '--warning'\nValid arguments are:");
+    for candidate in WARNING_KEYWORDS {
+        msg.push_str(&format!("\n  - '{candidate}'"));
+    }
+    Err(usage_error(2, msg))
+}
+
 /// The files to archive: the operands, with the names read from each
 /// -T/--files-from list put where the option was given.
 fn files_to_archive(matches: &ArgMatches) -> UResult<Vec<PathBuf>> {
@@ -345,6 +408,11 @@ pub fn uu_app() -> Command {
             // Common options
             arg!(-v --verbose "Verbosely list files processed"),
             arg!(--"no-recursion" "Avoid descending automatically in directories"),
+            // Like GNU tar, the next argument is the keyword even if it starts with '-'.
+            arg!(--warning <KEYWORD> "Warning control")
+                .action(ArgAction::Append)
+                .allow_hyphen_values(true)
+                .value_parser(clap::builder::OsStringValueParser::new()),
             // Member selection for -x/-t is not supported yet, so refuse it there.
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")
                 .conflicts_with_all(["extract", "list"])

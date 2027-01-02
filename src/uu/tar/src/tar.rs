@@ -96,9 +96,8 @@ fn expand_posix_keystring(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsStri
 }
 
 /// Returns true when clap rejected a value because it was missing (for example
-/// `tar -cf` with nothing after `-f`). `--file` is the only option taking a
-/// value, and explicitly empty values (`-f ""` or an empty file operand) are
-/// accepted by the parsers, so an empty invalid value can only mean this.
+/// `tar -cf` with nothing after `-f`). Explicitly empty paths for `--file`,
+/// `--add-file`, or file operands are accepted by their value parsers.
 fn is_missing_value(err: &clap::Error) -> bool {
     use clap::error::{ContextKind, ContextValue};
     matches!(
@@ -265,13 +264,19 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     ))
 }
 
-/// The files to archive: the operands, with the names read from each
-/// -T/--files-from list put where the option was given.
+/// The files to archive: operands and --add-file paths, with the names read
+/// from each -T/--files-from list put where the option was given.
 fn files_to_archive(matches: &ArgMatches) -> UResult<Vec<PathBuf>> {
     let mut files: Vec<(usize, PathBuf)> = Vec::new();
     if let (Some(indices), Some(operands)) = (
         matches.indices_of("files"),
         matches.get_many::<PathBuf>("files"),
+    ) {
+        files.extend(indices.zip(operands.cloned()));
+    }
+    if let (Some(indices), Some(operands)) = (
+        matches.indices_of("add-file"),
+        matches.get_many::<PathBuf>("add-file"),
     ) {
         files.extend(indices.zip(operands.cloned()));
     }
@@ -346,6 +351,11 @@ pub fn uu_app() -> Command {
             arg!(-v --verbose "Verbosely list files processed"),
             arg!(--"no-recursion" "Avoid descending automatically in directories"),
             // Member selection for -x/-t is not supported yet, so refuse it there.
+            arg!(--"add-file" <FILE> "Add FILE to the archive")
+                .conflicts_with_all(["extract", "list"])
+                .action(ArgAction::Append)
+                .allow_hyphen_values(true)
+                .value_parser(path_value_parser()),
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")
                 .conflicts_with_all(["extract", "list"])
                 .action(ArgAction::Append)

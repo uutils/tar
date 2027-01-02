@@ -237,6 +237,7 @@ fn append_special<W: Write>(
     metadata: &Metadata,
 ) -> Result<(), TarError> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use uucore::fs::{major, minor};
 
     let file_type = metadata.file_type();
     if file_type.is_socket() {
@@ -250,12 +251,9 @@ fn append_special<W: Write>(
         });
     }
     if !file_type.is_fifo() {
-        // The same major/minor split as the tar crate.
-        let rdev = metadata.rdev();
-        let major = ((rdev >> 32) & 0xffff_f000) | ((rdev >> 8) & 0x0000_0fff);
-        let minor = ((rdev >> 12) & 0xffff_ff00) | (rdev & 0x0000_00ff);
-        header.set_device_major(major as u32)?;
-        header.set_device_minor(minor as u32)?;
+        let rdev = metadata.rdev() as _;
+        header.set_device_major(major(rdev) as u32)?;
+        header.set_device_minor(minor(rdev) as u32)?;
     }
     Ok(builder.append_data(&mut header, name, io::empty())?)
 }

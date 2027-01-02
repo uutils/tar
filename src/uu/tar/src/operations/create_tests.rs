@@ -189,3 +189,29 @@ fn test_create_archive_device_fields_are_empty_for_entries_that_are_not_devices(
     }
     assert_eq!(entries, 4);
 }
+
+#[test]
+#[cfg(unix)]
+fn test_create_archive_keeps_device_numbers() {
+    use std::os::unix::fs::MetadataExt;
+    use uucore::fs::{major, minor};
+
+    let rdev = fs::metadata("/dev/null").unwrap().rdev() as _;
+
+    let mut archive_bytes = Vec::new();
+    create_archive(
+        &mut archive_bytes,
+        io::sink(),
+        &[Path::new("/dev/null")],
+        &CreateOptions::default(),
+    )
+    .unwrap();
+
+    let mut archive = Archive::new(archive_bytes.as_slice());
+    let entry = archive.entries().unwrap().next().unwrap().unwrap();
+    let header = entry.header();
+    assert!(header.entry_type().is_character_special());
+    let (major, minor) = (major(rdev) as u32, minor(rdev) as u32);
+    assert_eq!(header.device_major().unwrap(), Some(major));
+    assert_eq!(header.device_minor().unwrap(), Some(minor));
+}

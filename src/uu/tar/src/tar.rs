@@ -38,7 +38,7 @@ fn is_posix_keystring(s: &str) -> bool {
     let valid_chars = "cxturvwfblmoz";
     // function letters: c=create, x=extract, t=list, u=update, r=append
     // modifier letters: v=verbose, w=interactive, f=file, b=blocking-factor,
-    //                   l=one-file-system, m=modification-time, o=no-same-owner,
+    //                   l=check-links, m=modification-time, o=no-same-owner,
     //                   z=gzip
     s.chars().all(|c| valid_chars.contains(c)) && s.chars().any(|c| "cxtur".contains(c))
 }
@@ -176,6 +176,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let verbose = matches.get_flag("verbose");
     let allow_absolute = matches.get_flag("absolute-names");
     let recursive = !matches.get_flag("no-recursion");
+    let check_links = matches.get_flag("check-links");
     let explicit_compression = if matches.get_flag("gzip") {
         Some(CompressionMode::Gzip)
     } else if matches.get_flag("zstd") {
@@ -221,6 +222,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             allow_absolute,
             verbose,
             recursive,
+            check_links,
             compression: explicit_compression.unwrap_or(CompressionMode::None),
         };
         let output_is_stdout = archive_path == Path::new("-");
@@ -320,45 +322,55 @@ pub fn uu_app() -> Command {
         .override_usage(format_usage(USAGE))
         .infer_long_args(true)
         .disable_help_flag(true)
-        .args([
-            // Main operation modes
-            arg!(-c --create "Create a new archive").conflicts_with_all(["extract", "list"]),
-            // arg!(-d --diff "Find differences between archive and file system").alias("compare"),
-            // arg!(-r --append "Append files to end of archive"),
-            arg!(-t --list "List contents of archive").conflicts_with_all(["create", "extract"]),
-            // arg!(-u --update "Only append files newer than copy in archive"),
+        // Main operation modes
+        .arg(arg!(-c --create "Create a new archive").conflicts_with_all(["extract", "list"]))
+        // .arg(arg!(-d --diff "Find differences between archive and file system").alias("compare"))
+        // .arg(arg!(-r --append "Append files to end of archive"))
+        .arg(arg!(-t --list "List contents of archive").conflicts_with_all(["create", "extract"]))
+        // .arg(arg!(-u --update "Only append files newer than copy in archive"))
+        .arg(
             arg!(-x --extract "Extract files from archive")
                 .alias("get")
                 .conflicts_with_all(["create", "list"]),
-            // Archive file
+        )
+        // Archive file
+        .arg(
             arg!(-f --file <ARCHIVE> "Use archive file or device ARCHIVE")
                 .value_parser(path_value_parser()),
-            arg!(
-                -P --"absolute-names"
-                "Don't strip leading '/'s from file names"
-            ),
-            // Compression options
-            arg!(-z --gzip "Filter through gzip").conflicts_with("zstd"),
-            // arg!(-j --bzip2 "Filter through bzip2"),
-            // arg!(-J --xz "Filter through xz"),
-            arg!(--zstd "Filter through zstd").conflicts_with("gzip"),
-            // Common options
-            arg!(-v --verbose "Verbosely list files processed"),
-            arg!(--"no-recursion" "Avoid descending automatically in directories"),
-            // Member selection for -x/-t is not supported yet, so refuse it there.
+        )
+        .arg(arg!(
+            -P --"absolute-names"
+            "Don't strip leading '/'s from file names"
+        ))
+        // Compression options
+        .arg(arg!(-z --gzip "Filter through gzip").conflicts_with("zstd"))
+        // .arg(arg!(-j --bzip2 "Filter through bzip2"))
+        // .arg(arg!(-J --xz "Filter through xz"))
+        .arg(arg!(--zstd "Filter through zstd").conflicts_with("gzip"))
+        // Common options
+        .arg(arg!(-v --verbose "Verbosely list files processed"))
+        .arg(
+            arg!(-l --"check-links" "Print a message if not all links are dumped")
+                .overrides_with("check-links"),
+        )
+        .arg(arg!(--"no-recursion" "Avoid descending automatically in directories"))
+        // Member selection for -x/-t is not supported yet, so refuse it there.
+        .arg(
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")
                 .conflicts_with_all(["extract", "list"])
                 .action(ArgAction::Append)
                 .value_parser(clap::value_parser!(PathBuf)),
-            // arg!(-h --dereference "Follow symlinks"),
-            // arg!(-p --"preserve-permissions" "Extract information about file permissions"),
-            // Help
-            arg!(--help "Print help information").action(ArgAction::Help),
-            // Files to process
+        )
+        // .arg(arg!(-h --dereference "Follow symlinks"))
+        // .arg(arg!(-p --"preserve-permissions" "Extract information about file permissions"))
+        // Help
+        .arg(arg!(--help "Print help information").action(ArgAction::Help))
+        // Files to process
+        .arg(
             arg!([files]... "Files to archive or extract")
                 .action(ArgAction::Append)
                 .value_parser(path_value_parser()),
-        ])
+        )
 }
 
 #[cfg(test)]

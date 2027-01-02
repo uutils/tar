@@ -92,6 +92,10 @@ pub enum TarError {
     #[error("{path}: Member name contains '..'")]
     MemberNameContainsDotDot { path: PathBuf },
 
+    /// Not all hard links to a dumped file were archived (`-l`/`--check-links`)
+    #[error("Missing links to '{path}'.")]
+    MissingLinks { path: PathBuf },
+
     /// Errors that were reported earlier and recovered from
     #[error("Exiting with failure status due to previous errors")]
     PreviousErrors,
@@ -122,8 +126,10 @@ fn io_error_message(err: &io::Error) -> String {
     }
 }
 
-/// Reports an error that tar recovers from: the operation carries on, and has to
-/// end with [`finish_after_previous_errors`].
+/// Reports a diagnostic message to stderr while allowing the operation to
+/// continue. Recoverable errors (as opposed to warnings such as
+/// [`TarError::MissingLinks`]) must also end with
+/// [`finish_after_previous_errors`].
 pub fn report_recoverable(err: &TarError) -> Result<(), TarError> {
     writeln!(io::stderr(), "{}: {err}", uucore::util_name())?;
     Ok(())

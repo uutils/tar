@@ -122,6 +122,33 @@ fn test_expand_cbf() {
 }
 
 #[test]
+fn test_expand_clf() {
+    let input = osvec(&["tar", "clf", "archive.tar", "file.txt"]);
+    let expected = osvec(&["tar", "-c", "-l", "-f", "archive.tar", "file.txt"]);
+    assert_eq!(expand_posix_keystring(input), expected);
+}
+
+#[test]
+fn test_check_links_flag_parsing_and_repeats() {
+    let matches = uu_app()
+        .try_get_matches_from(["tar", "-l", "-l", "-cf", "out.tar", "file.txt"])
+        .unwrap();
+    assert!(matches.get_flag("check-links"));
+
+    let matches = uu_app()
+        .try_get_matches_from([
+            "tar",
+            "--check-links",
+            "--check-links",
+            "-cf",
+            "out.tar",
+            "file.txt",
+        ])
+        .unwrap();
+    assert!(matches.get_flag("check-links"));
+}
+
+#[test]
 fn test_uumain_dispatches_zstd_create_list_extract() {
     let tempdir = tempdir().unwrap();
     let _guard = crate::operations::TestDirGuard::enter(tempdir.path());

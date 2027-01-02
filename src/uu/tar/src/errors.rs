@@ -76,6 +76,30 @@ pub enum TarError {
     #[error("Cannot extract '{path}': {source}")]
     CannotExtract { path: PathBuf, source: io::Error },
 
+    /// Cannot create a directory while extracting
+    #[error("{path}: Cannot mkdir: {}", io_error_message(.source))]
+    CannotMkdir { path: PathBuf, source: io::Error },
+
+    /// Cannot open a file while extracting
+    #[error("{path}: Cannot open: {}", io_error_message(.source))]
+    CannotOpen { path: PathBuf, source: io::Error },
+
+    /// Cannot create a symlink while extracting
+    #[error("{path}: Cannot create symlink to '{target}': {}", io_error_message(.source))]
+    CannotCreateSymlink {
+        path: PathBuf,
+        target: PathBuf,
+        source: io::Error,
+    },
+
+    /// Cannot create a hard link while extracting
+    #[error("{path}: Cannot hard link to '{target}': {}", io_error_message(.source))]
+    CannotCreateHardLink {
+        path: PathBuf,
+        target: PathBuf,
+        source: io::Error,
+    },
+
     /// General tar operation error
     #[error("{0}")]
     TarOperationError(String),
@@ -112,14 +136,21 @@ impl TarError {
     }
 }
 
-/// The message for an I/O error, without the "(os error N)" suffix. A missing
-/// file reads "No such file or directory" on every platform, like GNU tar
-/// (Windows would otherwise say "The system cannot find the file specified").
-fn io_error_message(err: &io::Error) -> String {
+/// The message for an I/O error, without the "(os error N)" suffix. On Windows,
+/// common error kinds are mapped to POSIX/GNU wording (Windows would otherwise
+/// say e.g. "The system cannot find the file specified"). On Unix, `strip_errno`
+/// already preserves exact errno strings (such as distinguishing `EACCES` from
+/// `EPERM`).
+pub(crate) fn io_error_message(err: &io::Error) -> String {
+    #[cfg(windows)]
     match err.kind() {
-        io::ErrorKind::NotFound => "No such file or directory".to_string(),
-        _ => strip_errno(err),
+        io::ErrorKind::NotFound => return "No such file or directory".to_string(),
+        io::ErrorKind::AlreadyExists => return "File exists".to_string(),
+        io::ErrorKind::PermissionDenied => return "Permission denied".to_string(),
+        io::ErrorKind::NotADirectory => return "Not a directory".to_string(),
+        _ => {}
     }
+    strip_errno(err)
 }
 
 /// Reports an error that tar recovers from: the operation carries on, and has to

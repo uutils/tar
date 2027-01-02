@@ -30,9 +30,19 @@ pub fn extract_archive(
     verbose: bool,
     compression: CompressionMode,
 ) -> UResult<()> {
+    extract_archive_to(input, io::stdout().lock(), verbose, compression)
+}
+
+/// Extract files from a tar archive, sending verbose output to `output`.
+pub(crate) fn extract_archive_to(
+    input: impl Read,
+    output: impl Write,
+    verbose: bool,
+    compression: CompressionMode,
+) -> UResult<()> {
     let reader = open_archive_reader(input, compression)?;
     let mut archive = Archive::new(reader);
-    let mut out = BufWriter::new(io::stdout().lock());
+    let mut out = BufWriter::new(output);
 
     // Members that were refused are reported as they are met; like GNU tar, the
     // remaining members are still extracted and the exit status records the failure.

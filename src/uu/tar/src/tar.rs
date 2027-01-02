@@ -10,7 +10,7 @@ pub mod operations;
 use crate::errors::TarError;
 use clap::{arg, crate_version, ArgAction, ArgMatches, Command};
 use std::fs::{self, File};
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use uucore::error::UResult;
 use uucore::format_usage;
@@ -96,9 +96,9 @@ fn expand_posix_keystring(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsStri
 }
 
 /// Returns true when clap rejected a value because it was missing (for example
-/// `tar -cf` with nothing after `-f`). `--file` is the only option taking a
-/// value, and explicitly empty values (`-f ""` or an empty file operand) are
-/// accepted by the parsers, so an empty invalid value can only mean this.
+/// `tar -cf` with nothing after `-f`). Options taking a path (`--file`,
+/// `--index-file`) accept explicitly empty values (`-f ""`), so an empty
+/// invalid value can only mean a missing argument.
 fn is_missing_value(err: &clap::Error) -> bool {
     use clap::error::{ContextKind, ContextValue};
     matches!(
@@ -112,6 +112,30 @@ fn is_missing_value(err: &clap::Error) -> bool {
 /// of a usage error.
 fn path_value_parser() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
     clap::builder::TypedValueParser::map(clap::builder::OsStringValueParser::new(), PathBuf::from)
+}
+
+/// Opens `--index-file` for writing when provided.
+fn open_index_file(path: Option<&PathBuf>) -> UResult<Option<File>> {
+    path.map(|path| {
+        File::create(path).map_err(|source| {
+            TarError::CannotOpen {
+                path: path.clone(),
+                source,
+            }
+            .into()
+        })
+    })
+    .transpose()
+}
+
+/// Returns the `--index-file` writer if given, or locked stdout otherwise.
+fn index_or_stdout(matches: &ArgMatches) -> UResult<Box<dyn Write>> {
+    Ok(
+        match open_index_file(matches.get_one::<PathBuf>("index-file"))? {
+            Some(file) => Box::new(file),
+            None => Box::new(io::stdout().lock()),
+        },
+    )
 }
 
 /// Builds a usage error with the given exit status. Like GNU tar, it is not
@@ -190,13 +214,14 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             uucore::error::USimpleError::new(64, "option requires an argument -- 'f'")
         })?;
 
+        let mut output = index_or_stdout(&matches)?;
         let compression = explicit_compression.unwrap_or(CompressionMode::Auto);
         return if archive_path == Path::new("-") {
-            operations::extract::extract_archive(io::stdin(), verbose, compression)
+            operations::extract::extract_archive_to(io::stdin(), &mut output, verbose, compression)
         } else {
             let file =
                 File::open(archive_path).map_err(|e| TarError::from_io_error(e, archive_path))?;
-            operations::extract::extract_archive(file, verbose, compression)
+            operations::extract::extract_archive_to(file, &mut output, verbose, compression)
         };
     }
 
@@ -224,21 +249,27 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             compression: explicit_compression.unwrap_or(CompressionMode::None),
         };
         let output_is_stdout = archive_path == Path::new("-");
+        if output_is_stdout && io::stdout().is_terminal() {
+            return Err(TarError::RefuseWriteArchiveToTerminal.into());
+        }
+        let index_file = open_index_file(matches.get_one::<PathBuf>("index-file"))?;
         return if output_is_stdout {
-            if io::stdout().is_terminal() {
-                Err(TarError::RefuseWriteArchiveToTerminal.into())
-            } else {
-                let output = io::stdout().lock();
-                let status_output = io::stderr();
-                operations::create::create_archive(output, status_output, &files, &options)
-            }
+            let output = io::stdout().lock();
+            let mut status_output: Box<dyn Write> = match index_file {
+                Some(file) => Box::new(file),
+                None => Box::new(io::stderr()),
+            };
+            operations::create::create_archive(output, &mut status_output, &files, &options)
         } else {
             let output = File::create(archive_path).map_err(|e| TarError::CannotCreateArchive {
                 path: archive_path.clone(),
                 source: e,
             })?;
-            let status_output = io::stdout().lock();
-            operations::create::create_archive(output, status_output, &files, &options)
+            let mut status_output: Box<dyn Write> = match index_file {
+                Some(file) => Box::new(file),
+                None => Box::new(io::stdout().lock()),
+            };
+            operations::create::create_archive(output, &mut status_output, &files, &options)
         };
     }
 
@@ -248,13 +279,20 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             uucore::error::USimpleError::new(64, "option requires an argument -- 'f'")
         })?;
 
+        let mut output = index_or_stdout(&matches)?;
         let compression = explicit_compression.unwrap_or(CompressionMode::Auto);
         return if archive_path == Path::new("-") {
-            operations::list::list_archive(io::stdin(), archive_path, verbose, compression)
+            operations::list::list_archive_to(
+                io::stdin(),
+                archive_path,
+                &mut output,
+                verbose,
+                compression,
+            )
         } else {
             let file =
                 File::open(archive_path).map_err(|e| TarError::from_io_error(e, archive_path))?;
-            operations::list::list_archive(file, archive_path, verbose, compression)
+            operations::list::list_archive_to(file, archive_path, &mut output, verbose, compression)
         };
     }
 
@@ -344,6 +382,9 @@ pub fn uu_app() -> Command {
             arg!(--zstd "Filter through zstd").conflicts_with("gzip"),
             // Common options
             arg!(-v --verbose "Verbosely list files processed"),
+            arg!(--"index-file" <FILE> "Send verbose output to FILE")
+                .overrides_with("index-file")
+                .value_parser(path_value_parser()),
             arg!(--"no-recursion" "Avoid descending automatically in directories"),
             // Member selection for -x/-t is not supported yet, so refuse it there.
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")

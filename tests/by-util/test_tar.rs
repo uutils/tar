@@ -2369,3 +2369,134 @@ fn test_create_file_modified_while_read_keeps_its_size() {
         "f: file changed as we read it",
     );
 }
+
+#[test]
+fn test_index_file_create_list_extract() {
+    let (at, _ucmd) = at_and_ucmd!();
+    at.write("a.txt", "alpha");
+    at.write("b.txt", "beta");
+
+    // Create with -v sends verbose names to --index-file (not stdout).
+    new_ucmd!()
+        .args(&[
+            "-cvf",
+            "archive.tar",
+            "--index-file=create.idx",
+            "a.txt",
+            "b.txt",
+        ])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_output();
+    assert_eq!(at.read("create.idx"), "a.txt\nb.txt\n");
+
+    // Create to stdout with -v also writes verbose names to --index-file (not stderr).
+    let result = new_ucmd!()
+        .args(&["-cvf", "-", "--index-file=stdout.idx", "a.txt"])
+        .current_dir(at.as_string())
+        .succeeds();
+    result.no_stderr();
+    assert!(!result.stdout().is_empty());
+    assert_eq!(at.read("stdout.idx"), "a.txt\n");
+
+    // List (plain and verbose) writes listing to --index-file.
+    new_ucmd!()
+        .args(&["-tf", "archive.tar", "--index-file=list.idx"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_output();
+    assert_eq!(at.read("list.idx"), "a.txt\nb.txt\n");
+
+    new_ucmd!()
+        .args(&["-tvf", "archive.tar", "--index-file=list_v.idx"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_output();
+    let verbose_listing = at.read("list_v.idx");
+    assert!(verbose_listing.contains("a.txt\n"));
+    assert!(verbose_listing.contains("b.txt\n"));
+
+    // Extract with -v writes extracted names to --index-file.
+    at.mkdir("out");
+    new_ucmd!()
+        .args(&[
+            "-xvf",
+            &at.plus_as_string("archive.tar"),
+            "--index-file",
+            &at.plus_as_string("extract.idx"),
+        ])
+        .current_dir(at.plus_as_string("out"))
+        .succeeds()
+        .no_output();
+    assert_eq!(at.read("extract.idx"), "a.txt\nb.txt\n");
+    assert_eq!(at.read("out/a.txt"), "alpha");
+    assert_eq!(at.read("out/b.txt"), "beta");
+}
+
+#[test]
+fn test_index_file_edge_cases() {
+    let (at, _ucmd) = at_and_ucmd!();
+    at.write("a.txt", "alpha");
+
+    // Repeated --index-file: last one wins and earlier one is not created.
+    new_ucmd!()
+        .args(&[
+            "-cvf",
+            "archive.tar",
+            "--index-file=first.idx",
+            "--index-file=second.idx",
+            "a.txt",
+        ])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_output();
+    assert!(!at.file_exists("first.idx"));
+    assert_eq!(at.read("second.idx"), "a.txt\n");
+
+    // Without -v, --index-file is still created (empty) and truncates existing content.
+    at.write("quiet.idx", "stale");
+    new_ucmd!()
+        .args(&["-cf", "quiet.tar", "--index-file=quiet.idx", "a.txt"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_output();
+    assert_eq!(at.read("quiet.idx"), "");
+
+    // `--index-file=-` creates a literal file named `-`.
+    new_ucmd!()
+        .args(&["-cvf", "dash.tar", "--index-file=-", "a.txt"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_output();
+    assert_eq!(at.read("-"), "a.txt\n");
+
+    // Unopenable --index-file fails with exit 2 before creating the archive.
+    new_ucmd!()
+        .args(&[
+            "-cvf",
+            "should_not_exist.tar",
+            "--index-file=missing_dir/out.idx",
+            "a.txt",
+        ])
+        .current_dir(at.as_string())
+        .fails()
+        .code_is(2)
+        .stderr_contains("missing_dir/out.idx: Cannot open: No such file or directory")
+        .stderr_contains("Error is not recoverable: exiting now");
+    assert!(!at.file_exists("should_not_exist.tar"));
+
+    // Empty --index-file fails with Cannot open (exit 2), while missing value exits 64.
+    new_ucmd!()
+        .args(&["-cvf", "empty_idx.tar", "--index-file=", "a.txt"])
+        .current_dir(at.as_string())
+        .fails()
+        .code_is(2)
+        .stderr_contains(": Cannot open: No such file or directory");
+
+    new_ucmd!()
+        .args(&["-cf", "missing_val.tar", "--index-file"])
+        .current_dir(at.as_string())
+        .fails()
+        .code_is(64)
+        .stderr_does_not_contain("not recoverable");
+}

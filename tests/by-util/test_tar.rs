@@ -2369,3 +2369,186 @@ fn test_create_file_modified_while_read_keeps_its_size() {
         "f: file changed as we read it",
     );
 }
+
+// TAR_OPTIONS environment variable tests
+
+#[test]
+fn test_tar_options_applies_flags_and_archive_file() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("dir");
+    at.write("dir/inside.txt", "inside");
+
+    // --no-recursion and -v from TAR_OPTIONS apply to create, and duplicate -v is allowed.
+    ucmd.env("TAR_OPTIONS", "--no-recursion -v")
+        .args(&["-cvf", "out.tar", "dir"])
+        .succeeds()
+        .stdout_contains("dir");
+
+    let listing = new_ucmd!()
+        .current_dir(at.as_string())
+        .env("TAR_OPTIONS", "-t -f out.tar")
+        .succeeds();
+    let entries: Vec<&str> = listing.stdout_str().lines().collect();
+    assert_eq!(entries, ["dir/"]);
+}
+
+#[test]
+fn test_tar_options_with_posix_keystring_on_cli() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a.txt", "hello");
+
+    // Old-style keystring on CLI still expands when TAR_OPTIONS is set.
+    ucmd.env("TAR_OPTIONS", "-v")
+        .args(&["cf", "out.tar", "a.txt"])
+        .succeeds()
+        .stdout_contains("a.txt");
+
+    // Archive file from TAR_OPTIONS combines with keystring `c` on CLI.
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .env("TAR_OPTIONS", "-f from-env.tar")
+        .args(&["c", "a.txt"])
+        .succeeds();
+    assert!(at.file_exists("from-env.tar"));
+}
+
+#[test]
+fn test_tar_options_quoting_escaping_and_cli_compression_override() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a.txt", "hello");
+
+    // Quoted archive name with space, plus CLI --zstd overriding TAR_OPTIONS -z.
+    ucmd.env("TAR_OPTIONS", r#"-z -f "my archive.tar.zst""#)
+        .args(&["--zstd", "-c", "a.txt"])
+        .succeeds();
+    assert!(at.file_exists("my archive.tar.zst"));
+
+    // Bare `--` in TAR_OPTIONS does not stop CLI option parsing.
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .env("TAR_OPTIONS", "--")
+        .args(&["--zstd", "-tf", "my archive.tar.zst"])
+        .succeeds()
+        .stdout_contains("a.txt");
+}
+
+#[test]
+fn test_tar_options_compression_only() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a.txt", "hello");
+
+    ucmd.env("TAR_OPTIONS", "-z")
+        .args(&["-cf", "out.tar.gz", "a.txt"])
+        .succeeds();
+
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .args(&["-tzf", "out.tar.gz"])
+        .succeeds()
+        .stdout_contains("a.txt");
+}
+
+#[test]
+fn test_tar_options_errors() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a.txt", "hello");
+    at.write("list.txt", "a.txt\n");
+
+    // Non-option arguments and -T inside TAR_OPTIONS exit 2 without "not recoverable".
+    for env_val in ["a.txt", "cvf out.tar", "-- a.txt", "-T list.txt"] {
+        new_ucmd!()
+            .current_dir(at.as_string())
+            .env("TAR_OPTIONS", env_val)
+            .args(&["-cf", "out.tar", "a.txt"])
+            .fails()
+            .code_is(2)
+            .stderr_contains("non-option arguments in TAR_OPTIONS")
+            .stderr_does_not_contain("not recoverable");
+    }
+
+    // Unclosed quote exits 2 as a fatal split error.
+    ucmd.env("TAR_OPTIONS", r#"-f "unclosed"#)
+        .args(&["-c", "a.txt"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("cannot split TAR_OPTIONS: missing closing quote")
+        .stderr_contains("Error is not recoverable: exiting now");
+
+    // Unknown option or trailing missing value in TAR_OPTIONS exits 64.
+    for env_val in ["--no-such-option", "-f"] {
+        new_ucmd!()
+            .current_dir(at.as_string())
+            .env("TAR_OPTIONS", env_val)
+            .args(&["-c", "a.txt"])
+            .fails()
+            .code_is(64)
+            .stderr_contains("error parsing TAR_OPTIONS")
+            .stderr_does_not_contain("not recoverable");
+    }
+
+    // Conflicting operation across TAR_OPTIONS and CLI exits 2.
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .env("TAR_OPTIONS", "-c")
+        .args(&["-tf", "out.tar"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("more than one")
+        .stderr_does_not_contain("not recoverable");
+
+    // Multiple archive files across TAR_OPTIONS and CLI exits 2.
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .env("TAR_OPTIONS", "-f first.tar")
+        .args(&["-cf", "second.tar", "a.txt"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("Multiple archive files require '-M' option")
+        .stderr_does_not_contain("not recoverable");
+
+    // Extract from TAR_OPTIONS combined with -T on the command line exits 2.
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .env("TAR_OPTIONS", "-x")
+        .args(&["-f", "out.tar", "-T", "list.txt"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("the argument '--extract' cannot be used with '--files-from <FILE>'")
+        .stderr_does_not_contain("not recoverable");
+
+    // Only TAR_OPTIONS="-z" with no operation exits 2.
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .env("TAR_OPTIONS", "-z")
+        .fails()
+        .code_is(2)
+        .stderr_contains("You must specify one of the '-c', '-x', or '-t' options")
+        .stderr_does_not_contain("not recoverable");
+}
+
+#[test]
+fn test_tar_options_same_op_and_help() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a.txt", "hello");
+
+    // Repeating the same operation across TAR_OPTIONS and CLI succeeds.
+    ucmd.env("TAR_OPTIONS", "-c")
+        .args(&["-cf", "out.tar", "a.txt"])
+        .succeeds();
+    assert!(at.file_exists("out.tar"));
+
+    // Empty and whitespace-only TAR_OPTIONS are ignored.
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .env("TAR_OPTIONS", "  \t\n ")
+        .args(&["-tf", "out.tar"])
+        .succeeds()
+        .stdout_contains("a.txt");
+
+    // --help in TAR_OPTIONS prints help and exits 0.
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .env("TAR_OPTIONS", "--help")
+        .succeeds()
+        .stdout_contains("an archiving utility");
+}

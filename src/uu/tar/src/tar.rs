@@ -9,6 +9,7 @@ pub mod operations;
 
 use crate::errors::TarError;
 use clap::{arg, crate_version, ArgAction, ArgMatches, Command};
+use operations::create::ArchiveFormat;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -95,6 +96,17 @@ fn expand_posix_keystring(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsStri
     result
 }
 
+fn parse_format(name: &str) -> UResult<ArchiveFormat> {
+    match name {
+        "gnu" => Ok(ArchiveFormat::Gnu),
+        "oldgnu" => Ok(ArchiveFormat::OldGnu),
+        "ustar" => Ok(ArchiveFormat::Ustar),
+        "posix" | "pax" => Ok(ArchiveFormat::Posix),
+        "v7" => Ok(ArchiveFormat::V7),
+        _ => Err(usage_error(2, format!("{name}: Invalid archive format"))),
+    }
+}
+
 /// Returns true when clap rejected a value because it was missing (for example
 /// `tar -cf` with nothing after `-f`). `--file` is the only option taking a
 /// value, and explicitly empty values (`-f ""` or an empty file operand) are
@@ -173,6 +185,12 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         }
     };
 
+    // Like GNU tar, a bad --format is an error in every mode.
+    let format = match matches.get_one::<String>("format") {
+        Some(name) => parse_format(name)?,
+        None => ArchiveFormat::default(),
+    };
+
     let verbose = matches.get_flag("verbose");
     let allow_absolute = matches.get_flag("absolute-names");
     let recursive = !matches.get_flag("no-recursion");
@@ -222,6 +240,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             verbose,
             recursive,
             compression: explicit_compression.unwrap_or(CompressionMode::None),
+            format,
         };
         let output_is_stdout = archive_path == Path::new("-");
         return if output_is_stdout {
@@ -337,6 +356,7 @@ pub fn uu_app() -> Command {
                 -P --"absolute-names"
                 "Don't strip leading '/'s from file names"
             ),
+            arg!(-H --format <FORMAT> "Create archive of the given format"),
             // Compression options
             arg!(-z --gzip "Filter through gzip").conflicts_with("zstd"),
             // arg!(-j --bzip2 "Filter through bzip2"),

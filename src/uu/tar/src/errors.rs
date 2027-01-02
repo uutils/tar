@@ -72,6 +72,18 @@ pub enum TarError {
     #[error("{path}: File shrank by {missing} byte{}; padding with zeros", if *.missing == 1 { "" } else { "s" })]
     FileShrank { path: PathBuf, missing: u64 },
 
+    /// A name that does not fit in the archive format; the entry is skipped
+    #[error("{path}: file name is too long (max {max}); not dumped")]
+    FileNameTooLong { path: PathBuf, max: usize },
+
+    /// A name without a `/` where the ustar format can split it; skipped too
+    #[error("{path}: file name is too long (cannot be split); not dumped")]
+    FileNameCannotBeSplit { path: PathBuf },
+
+    /// A link target that does not fit in the archive format; it is truncated
+    #[error("{target}: link name is too long; not dumped")]
+    LinkNameTooLong { target: PathBuf },
+
     /// Cannot extract an archive entry
     #[error("Cannot extract '{path}': {source}")]
     CannotExtract { path: PathBuf, source: io::Error },

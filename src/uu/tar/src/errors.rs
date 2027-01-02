@@ -40,6 +40,18 @@ pub enum TarError {
     #[error("{path}: Cannot stat: {}", io_error_message(.source))]
     CannotStat { path: PathBuf, source: io::Error },
 
+    /// A file operand to archive cannot be stat'ed, reported as a warning with `--ignore-failed-read`
+    #[error("{path}: Warning: Cannot stat: {}", io_error_message(.source))]
+    WarningCannotStat { path: PathBuf, source: io::Error },
+
+    /// A file or directory to archive cannot be opened
+    #[error("{path}: Cannot open: {}", io_error_message(.source))]
+    CannotOpen { path: PathBuf, source: io::Error },
+
+    /// A file or directory to archive cannot be opened, reported as a warning with `--ignore-failed-read`
+    #[error("{path}: Warning: Cannot open: {}", io_error_message(.source))]
+    WarningCannotOpen { path: PathBuf, source: io::Error },
+
     /// Permission denied when accessing file
     #[error("{path}: Cannot open: Permission denied")]
     PermissionDenied { path: PathBuf },

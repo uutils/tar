@@ -176,6 +176,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let verbose = matches.get_flag("verbose");
     let allow_absolute = matches.get_flag("absolute-names");
     let recursive = !matches.get_flag("no-recursion");
+    let ignore_failed_read = matches.get_flag("ignore-failed-read");
     let explicit_compression = if matches.get_flag("gzip") {
         Some(CompressionMode::Gzip)
     } else if matches.get_flag("zstd") {
@@ -221,6 +222,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             allow_absolute,
             verbose,
             recursive,
+            ignore_failed_read,
             compression: explicit_compression.unwrap_or(CompressionMode::None),
         };
         let output_is_stdout = archive_path == Path::new("-");
@@ -344,6 +346,7 @@ pub fn uu_app() -> Command {
             arg!(--zstd "Filter through zstd").conflicts_with("gzip"),
             // Common options
             arg!(-v --verbose "Verbosely list files processed"),
+            arg!(--"ignore-failed-read" "Do not exit with nonzero on unreadable files"),
             arg!(--"no-recursion" "Avoid descending automatically in directories"),
             // Member selection for -x/-t is not supported yet, so refuse it there.
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")

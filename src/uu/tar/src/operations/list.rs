@@ -4,7 +4,7 @@
 // file that was distributed with this source code.
 
 use crate::compression::open_archive_reader;
-use crate::errors::TarError;
+use crate::errors::{finish_after_previous_errors, TarError};
 use crate::CompressionMode;
 use chrono::{Local, TimeZone};
 use std::io::Read;
@@ -25,6 +25,9 @@ pub fn list_archive(
     compression: CompressionMode,
 ) -> UResult<()> {
     let reader = open_archive_reader(input, compression)?;
+    let Some(reader) = super::read_first_block(reader)? else {
+        return finish_after_previous_errors();
+    };
     let mut archive = Archive::new(reader);
     let mut out = BufWriter::new(io::stdout().lock());
     let c_locale = member_name_c_locale();

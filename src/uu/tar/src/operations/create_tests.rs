@@ -149,7 +149,69 @@ fn test_create_archive_header_mode_is_permission_bits_only() {
         [
             ("dir/".to_string(), 0o750),
             ("dir/file".to_string(), 0o640),
-            ("dir/sub".to_string(), 0o4750),
+            ("dir/sub/".to_string(), 0o4750),
         ]
     );
+}
+
+/// GNU tar leaves the device fields of a non-device empty.
+#[test]
+#[cfg(unix)]
+fn test_create_archive_device_fields_are_empty_for_entries_that_are_not_devices() {
+    let tempdir = tempdir().unwrap();
+    let _guard = crate::operations::TestDirGuard::enter(tempdir.path());
+    fs::create_dir("dir").unwrap();
+    fs::write("dir/file", "a").unwrap();
+    std::os::unix::fs::symlink("file", "dir/link").unwrap();
+    let mkfifo = std::process::Command::new("mkfifo")
+        .arg("dir/fifo")
+        .status();
+    assert!(mkfifo.unwrap().success());
+
+    let mut archive_bytes = Vec::new();
+    create_archive(
+        &mut archive_bytes,
+        io::sink(),
+        &[Path::new("dir")],
+        &CreateOptions::default(),
+    )
+    .unwrap();
+
+    let mut archive = Archive::new(archive_bytes.as_slice());
+    let mut entries = 0;
+    for entry in archive.entries().unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.path().unwrap().into_owned();
+        let gnu = entry.header().as_gnu().unwrap();
+        assert_eq!(gnu.dev_major, [0; 8], "{name:?}");
+        assert_eq!(gnu.dev_minor, [0; 8], "{name:?}");
+        entries += 1;
+    }
+    assert_eq!(entries, 4);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_create_archive_keeps_device_numbers() {
+    use std::os::unix::fs::MetadataExt;
+    use uucore::fs::{major, minor};
+
+    let rdev = fs::metadata("/dev/null").unwrap().rdev() as _;
+
+    let mut archive_bytes = Vec::new();
+    create_archive(
+        &mut archive_bytes,
+        io::sink(),
+        &[Path::new("/dev/null")],
+        &CreateOptions::default(),
+    )
+    .unwrap();
+
+    let mut archive = Archive::new(archive_bytes.as_slice());
+    let entry = archive.entries().unwrap().next().unwrap().unwrap();
+    let header = entry.header();
+    assert!(header.entry_type().is_character_special());
+    let (major, minor) = (major(rdev) as u32, minor(rdev) as u32);
+    assert_eq!(header.device_major().unwrap(), Some(major));
+    assert_eq!(header.device_minor().unwrap(), Some(minor));
 }

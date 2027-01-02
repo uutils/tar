@@ -16,12 +16,20 @@ use std::path::{self, Path, PathBuf};
 use tar::{Builder, Header, HeaderMode};
 use uucore::error::UResult;
 
+/// A `--mode` argument: chmod-style changes applied to each entry's mode.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModeChange {
+    spec: String,
+    umask: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct CreateOptions {
     pub allow_absolute: bool,
     pub verbose: bool,
     pub recursive: bool,
     pub compression: CompressionMode,
+    pub mode: Option<ModeChange>,
 }
 
 impl Default for CreateOptions {
@@ -31,7 +39,40 @@ impl Default for CreateOptions {
             verbose: false,
             recursive: true,
             compression: CompressionMode::None,
+            mode: None,
         }
+    }
+}
+
+#[cfg(unix)]
+impl ModeChange {
+    pub fn parse(spec: &str, umask: u32) -> Result<Self, TarError> {
+        // uucore accepts these, GNU tar does not.
+        let has_octal = spec.contains(|c: char| c.is_ascii_digit());
+        if spec.contains(char::is_whitespace)
+            || spec.split(',').any(str::is_empty)
+            || (has_octal && spec.contains(','))
+        {
+            return Err(TarError::InvalidMode);
+        }
+        let change = Self {
+            spec: spec.to_string(),
+            umask,
+        };
+        change.apply(0, false)?;
+        Ok(change)
+    }
+
+    fn apply(&self, mode: u32, is_dir: bool) -> Result<u32, TarError> {
+        uucore::mode::parse_chmod(mode, &self.spec, is_dir, self.umask)
+            .map_err(|_| TarError::InvalidMode)
+    }
+}
+
+#[cfg(not(unix))]
+impl ModeChange {
+    fn apply(&self, _mode: u32, _is_dir: bool) -> Result<u32, TarError> {
+        Err(TarError::ModeNotSupported)
     }
 }
 
@@ -61,6 +102,7 @@ pub fn create_archive(
         verbose,
         recursive,
         compression,
+        ..
     } = *options;
     let output = BufWriter::new(output);
     let mut status_output = BufWriter::new(status_output);
@@ -102,11 +144,17 @@ pub fn create_archive(
         if metadata.is_dir() {
             if recursive {
                 // If it's a directory, recursively add all contents
-                append_tree(&mut builder, path, &normalized_name)
+                append_tree(&mut builder, path, &normalized_name, options)
             } else {
                 // --no-recursion: the directory entry only, named with a trailing
                 // slash like the top directory added by append_tree
-                append_entry(&mut builder, path, &normalized_name.join(""), &metadata)
+                append_entry(
+                    &mut builder,
+                    path,
+                    &normalized_name.join(""),
+                    &metadata,
+                    options,
+                )
             }
             .map_err(|e| {
                 with_io_context(e, |source| TarError::CannotAddDirectory {
@@ -116,12 +164,14 @@ pub fn create_archive(
             })?;
         } else {
             // For files and symlinks, add them directly
-            append_entry(&mut builder, path, &normalized_name, &metadata).map_err(|e| {
-                with_io_context(e, |source| TarError::CannotAddFile {
-                    path: path.to_path_buf(),
-                    source,
-                })
-            })?;
+            append_entry(&mut builder, path, &normalized_name, &metadata, options).map_err(
+                |e| {
+                    with_io_context(e, |source| TarError::CannotAddFile {
+                        path: path.to_path_buf(),
+                        source,
+                    })
+                },
+            )?;
         }
     }
 
@@ -143,6 +193,7 @@ fn append_tree<W: Write>(
     builder: &mut Builder<W>,
     src: &Path,
     name: &Path,
+    options: &CreateOptions,
 ) -> Result<(), TarError> {
     let mut stack = vec![src.to_path_buf()];
     while let Some(entry) = stack.pop() {
@@ -154,10 +205,10 @@ fn append_tree<W: Write>(
             }
             // `/` with the leading slash stripped has no name of its own.
             if entry_name != Path::new("") {
-                append_entry(builder, &entry, &entry_name, &metadata)?;
+                append_entry(builder, &entry, &entry_name, &metadata, options)?;
             }
         } else {
-            append_entry(builder, &entry, &entry_name, &metadata)?;
+            append_entry(builder, &entry, &entry_name, &metadata, options)?;
         }
     }
     Ok(())
@@ -169,12 +220,13 @@ fn append_entry<W: Write>(
     src: &Path,
     name: &Path,
     metadata: &Metadata,
+    options: &CreateOptions,
 ) -> Result<(), TarError> {
     let file_type = metadata.file_type();
     if file_type.is_file() {
-        return append_file(builder, src, name);
+        return append_file(builder, src, name, options);
     }
-    let mut header = entry_header(metadata)?;
+    let mut header = entry_header(metadata, options)?;
     if file_type.is_dir() {
         builder.append_data(&mut header, name, io::empty())?;
     } else if file_type.is_symlink() {
@@ -190,13 +242,14 @@ fn append_file<W: Write>(
     builder: &mut Builder<W>,
     src: &Path,
     name: &Path,
+    options: &CreateOptions,
 ) -> Result<(), TarError> {
     let file = fs::File::open(src)?;
     let metadata = file.metadata()?;
     let size = metadata.len();
     let mut contents = (&file).take(size);
     let padded = contents.by_ref().chain(io::repeat(0)).take(size);
-    builder.append_data(&mut entry_header(&metadata)?, name, padded)?;
+    builder.append_data(&mut entry_header(&metadata, options)?, name, padded)?;
 
     let missing = contents.limit();
     if missing > 0 {
@@ -214,11 +267,15 @@ fn append_file<W: Write>(
     Ok(())
 }
 
-fn entry_header(metadata: &Metadata) -> io::Result<Header> {
+fn entry_header(metadata: &Metadata, options: &CreateOptions) -> Result<Header, TarError> {
     let mut header = Header::new_gnu();
     header.set_metadata_in_mode(metadata, HeaderMode::Complete);
     // The type is in the typeflag; GNU tar keeps it out of the mode field.
-    header.set_mode(header.mode()? & 0o7777);
+    let mut mode = header.mode()? & 0o7777;
+    if let Some(change) = &options.mode {
+        mode = change.apply(mode, metadata.is_dir())?;
+    }
+    header.set_mode(mode);
     Ok(header)
 }
 

@@ -5,10 +5,13 @@
 
 pub mod compression;
 pub mod errors;
+pub mod exclude;
 pub mod operations;
 
 use crate::errors::TarError;
+use crate::exclude::Excludes;
 use clap::{arg, crate_version, ArgAction, ArgMatches, Command};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -221,6 +224,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             allow_absolute,
             verbose,
             recursive,
+            excludes: excludes(&matches)?,
             compression: explicit_compression.unwrap_or(CompressionMode::None),
         };
         let output_is_stdout = archive_path == Path::new("-");
@@ -312,6 +316,25 @@ fn read_file_list(list: &Path) -> UResult<Vec<PathBuf>> {
         .collect()
 }
 
+/// The patterns of --exclude. GNU tar applies them only to the files named
+/// after the option, so for now it is refused after the first file.
+fn excludes(matches: &ArgMatches) -> UResult<Excludes> {
+    let positions = |id| matches.indices_of(id).into_iter().flatten();
+    let first_file = positions("files").chain(positions("files-from")).min();
+    if positions("exclude").max() > first_file {
+        return Err(usage_error(2, "--exclude has to come before the files"));
+    }
+    let mut excludes = Excludes::default();
+    for pattern in matches
+        .get_many::<OsString>("exclude")
+        .into_iter()
+        .flatten()
+    {
+        excludes.add(pattern.as_encoded_bytes());
+    }
+    Ok(excludes)
+}
+
 #[allow(clippy::cognitive_complexity)]
 pub fn uu_app() -> Command {
     Command::new("tar (uutils)")
@@ -345,6 +368,12 @@ pub fn uu_app() -> Command {
             // Common options
             arg!(-v --verbose "Verbosely list files processed"),
             arg!(--"no-recursion" "Avoid descending automatically in directories"),
+            // Not supported yet with -x/-t and --no-recursion, so refuse it there.
+            arg!(--exclude <PATTERN> "Leave out files matching the shell pattern PATTERN")
+                .conflicts_with_all(["extract", "list", "no-recursion"])
+                .action(ArgAction::Append)
+                .allow_hyphen_values(true)
+                .value_parser(clap::value_parser!(OsString)),
             // Member selection for -x/-t is not supported yet, so refuse it there.
             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")
                 .conflicts_with_all(["extract", "list"])

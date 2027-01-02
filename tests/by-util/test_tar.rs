@@ -2369,3 +2369,304 @@ fn test_create_file_modified_while_read_keeps_its_size() {
         "f: file changed as we read it",
     );
 }
+
+// -h / --dereference tests
+
+#[cfg(unix)]
+#[test]
+fn test_create_dereference_chained_file_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("real.txt", "payload");
+    symlink("real.txt", at.plus("mid.txt")).unwrap();
+    symlink("mid.txt", at.plus("chain.txt")).unwrap();
+
+    ucmd.args(&["-chvf", "out.tar", "chain.txt"])
+        .succeeds()
+        .stdout_contains("chain.txt");
+
+    at.mkdir("ext");
+    new_ucmd!()
+        .current_dir(at.plus_as_string("ext"))
+        .args(&["-xf", "../out.tar"])
+        .succeeds();
+
+    assert!(
+        std::fs::symlink_metadata(at.plus("ext/chain.txt"))
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert_eq!(at.read("ext/chain.txt"), "payload");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_create_dereference_directory_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir_all("real_dir/sub");
+    at.write("real_dir/a.txt", "alpha");
+    at.write("real_dir/sub/b.txt", "beta");
+    symlink("real_dir", at.plus("link_dir")).unwrap();
+
+    ucmd.args(&["-chvf", "out.tar", "link_dir"])
+        .succeeds()
+        .stdout_contains("link_dir/");
+
+    at.mkdir("ext");
+    new_ucmd!()
+        .current_dir(at.plus_as_string("ext"))
+        .args(&["-xf", "../out.tar"])
+        .succeeds();
+
+    assert!(
+        std::fs::symlink_metadata(at.plus("ext/link_dir"))
+            .unwrap()
+            .file_type()
+            .is_dir()
+    );
+    assert_eq!(at.read("ext/link_dir/a.txt"), "alpha");
+    assert_eq!(at.read("ext/link_dir/sub/b.txt"), "beta");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_create_dereference_no_recursion_directory_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("real_dir");
+    at.write("real_dir/a.txt", "alpha");
+    symlink("real_dir", at.plus("link_dir")).unwrap();
+
+    ucmd.args(&[
+        "--dereference",
+        "--no-recursion",
+        "-cf",
+        "no_rec.tar",
+        "link_dir",
+    ])
+    .succeeds();
+
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .args(&["-tf", "no_rec.tar"])
+        .succeeds()
+        .stdout_is("link_dir/\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_create_dereference_keystring_and_list() {
+    use std::os::unix::fs::symlink;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("real.txt", "payload");
+    symlink("real.txt", at.plus("link.txt")).unwrap();
+
+    ucmd.args(&["chf", "old_style.tar", "link.txt"]).succeeds();
+
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .args(&["-thf", "old_style.tar"])
+        .succeeds()
+        .stdout_is("link.txt\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_create_dereference_symlink_to_fifo() {
+    use std::os::unix::fs::symlink;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    let fifo = at.plus_as_string("real_fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    symlink("real_fifo", at.plus("fifo_link")).unwrap();
+
+    ucmd.args(&["-chf", "fifo.tar", "fifo_link"]).succeeds();
+
+    let listing = new_ucmd!()
+        .current_dir(at.as_string())
+        .args(&["-tvf", "fifo.tar"])
+        .succeeds();
+    let line = listing.stdout_str().trim();
+    assert!(line.starts_with('p'), "expected FIFO entry, got: {line}");
+    assert!(line.ends_with("fifo_link"), "unexpected entry: {line}");
+    assert!(
+        !line.contains("->"),
+        "expected dereferenced FIFO, not symlink: {line}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_create_dereference_duplicate_file_symlinks_become_hardlinks() {
+    use std::os::unix::fs::symlink;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("real.txt", "shared");
+    symlink("real.txt", at.plus("s1.txt")).unwrap();
+    symlink("real.txt", at.plus("s2.txt")).unwrap();
+
+    ucmd.args(&["-chf", "links.tar", "s1.txt", "s2.txt"])
+        .succeeds();
+
+    let listing = new_ucmd!()
+        .current_dir(at.as_string())
+        .args(&["-tvf", "links.tar"])
+        .succeeds();
+    let lines: Vec<&str> = listing.stdout_str().lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with('-'), "first entry: {}", lines[0]);
+    assert!(lines[0].ends_with("s1.txt"), "first entry: {}", lines[0]);
+    assert!(lines[1].starts_with('h'), "second entry: {}", lines[1]);
+    assert!(
+        lines[1].ends_with("s2.txt link to s1.txt"),
+        "second entry: {}",
+        lines[1]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_create_dereference_shared_directory_dag() {
+    use std::os::unix::fs::symlink;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("shared_dir");
+    at.write("shared_dir/item.txt", "item");
+    symlink("shared_dir", at.plus("d1")).unwrap();
+    symlink("shared_dir", at.plus("d2")).unwrap();
+
+    ucmd.args(&["-chf", "dag.tar", "d1", "d2"]).succeeds();
+
+    let dag_listing = new_ucmd!()
+        .current_dir(at.as_string())
+        .args(&["-tvf", "dag.tar"])
+        .succeeds();
+    assert!(dag_listing.stdout_str().contains("d1/item.txt"));
+    assert!(
+        dag_listing
+            .stdout_str()
+            .contains("d2/item.txt link to d1/item.txt")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_create_dereference_top_level_dangling_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("ok.txt", "good");
+    symlink("missing.txt", at.plus("dead")).unwrap();
+
+    ucmd.args(&["-chf", "top_dead.tar", "dead", "ok.txt"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("dead: Cannot stat: No such file or directory")
+        .stderr_contains("Exiting with failure status due to previous errors");
+
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .args(&["-tf", "top_dead.tar"])
+        .succeeds()
+        .stdout_is("ok.txt\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_create_dereference_nested_dangling_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("tree");
+    at.write("tree/good.txt", "ok");
+    symlink("missing.txt", at.plus("tree/dead")).unwrap();
+
+    ucmd.args(&["-chvf", "inner_dead.tar", "tree"])
+        .fails()
+        .code_is(1)
+        .stdout_contains("tree/good.txt")
+        .stdout_does_not_contain("tree/dead")
+        .stderr_contains("tree/dead: File removed before we read it");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_create_dereference_direct_symlink_loop() {
+    use std::os::unix::fs::symlink;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("ok.txt", "good");
+    symlink("loop_b", at.plus("loop_a")).unwrap();
+    symlink("loop_a", at.plus("loop_b")).unwrap();
+
+    ucmd.args(&["-chf", "loop.tar", "loop_a", "ok.txt"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("loop_a: Cannot stat:")
+        .stderr_contains("Exiting with failure status due to previous errors");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_create_dereference_directory_symlink_cycle() {
+    use std::os::unix::fs::symlink;
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("cyc");
+    at.write("cyc/x.txt", "x");
+    symlink(".", at.plus("cyc/self")).unwrap();
+
+    ucmd.args(&["-chf", "cyc.tar", "cyc"])
+        .fails()
+        .code_is(2)
+        .stderr_contains("cyc/self: Cannot stat: Too many levels of symbolic links")
+        .stderr_contains("Exiting with failure status due to previous errors");
+
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .args(&["-tf", "cyc.tar"])
+        .succeeds()
+        .stdout_contains("cyc/x.txt");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_create_deep_directory_tree_low_nofile() {
+    let (at, _ucmd) = at_and_ucmd!();
+    let deep_rel = vec!["d"; 50].join("/");
+    at.mkdir_all(&deep_rel);
+    at.write(&format!("{deep_rel}/leaf.txt"), "deep");
+
+    let status = std::process::Command::new("sh")
+        .current_dir(at.as_string())
+        .args([
+            "-c",
+            r#"ulimit -n 32 && exec "$1" tar -cf deep.tar d"#,
+            "--",
+            env!("CARGO_BIN_EXE_tarapp"),
+        ])
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "tar should archive a 50-level tree with ulimit -n 32"
+    );
+
+    new_ucmd!()
+        .current_dir(at.as_string())
+        .args(&["-tf", "deep.tar"])
+        .succeeds()
+        .stdout_contains(format!("{deep_rel}/leaf.txt"));
+}

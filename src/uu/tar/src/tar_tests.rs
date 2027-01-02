@@ -53,6 +53,12 @@ fn test_keystring_accepts_gzip_modifier() {
 }
 
 #[test]
+fn test_keystring_accepts_dereference_modifier() {
+    assert!(is_posix_keystring("chf"));
+    assert!(is_posix_keystring("hcf"));
+}
+
+#[test]
 fn test_keystring_rejects_empty() {
     assert!(!is_posix_keystring(""));
 }

@@ -40,6 +40,10 @@ pub enum TarError {
     #[error("{path}: Cannot stat: {}", io_error_message(.source))]
     CannotStat { path: PathBuf, source: io::Error },
 
+    /// A directory symlink cycle was encountered while dereferencing
+    #[error("{path}: Cannot stat: Too many levels of symbolic links")]
+    TooManySymlinkLevels { path: PathBuf },
+
     /// Permission denied when accessing file
     #[error("{path}: Cannot open: Permission denied")]
     PermissionDenied { path: PathBuf },
@@ -71,6 +75,10 @@ pub enum TarError {
     /// A file lost its last `missing` bytes while its data was archived
     #[error("{path}: File shrank by {missing} byte{}; padding with zeros", if *.missing == 1 { "" } else { "s" })]
     FileShrank { path: PathBuf, missing: u64 },
+
+    /// A file disappeared (or a dangling symlink could not be followed) during traversal
+    #[error("{path}: File removed before we read it")]
+    FileRemoved { path: PathBuf },
 
     /// Cannot extract an archive entry
     #[error("Cannot extract '{path}': {source}")]

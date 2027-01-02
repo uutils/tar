@@ -77,6 +77,7 @@ pub fn extract_archive(
     }
 
     out.flush().map_err(TarError::Io)?;
+    archive.into_inner().finish()?;
     if refused_member {
         return finish_after_previous_errors();
     }

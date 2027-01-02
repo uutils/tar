@@ -45,6 +45,7 @@ pub fn list_archive(
     }
 
     out.flush().map_err(TarError::Io)?;
+    archive.into_inner().finish()?;
     Ok(())
 }
 

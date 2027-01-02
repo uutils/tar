@@ -1705,6 +1705,102 @@ fn test_posix_b_matches_dash_prefix_failure() {
         .stderr_contains("unexpected argument '-b'");
 }
 
+#[test]
+fn test_old_style_key_with_files_from() {
+    let (at, _ucmd) = at_and_ucmd!();
+    at.write("a.txt", "alpha");
+    at.write("list", "a.txt\n");
+    at.touch("empty");
+
+    // Empty -T list via old-style keystring (GNU test T-empty)
+    new_ucmd!()
+        .args(&["cfvT", "empty.tar", "empty"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_output();
+    new_ucmd!()
+        .args(&["tf", "empty.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_output();
+
+    // Order of argument-taking letters determines operand order (cfvT, cfTv, cTf)
+    for (args, archive) in [
+        (&["cfvT", "a1.tar", "list"][..], "a1.tar"),
+        (&["cfTv", "a2.tar", "list"][..], "a2.tar"),
+        (&["cTf", "list", "a3.tar"][..], "a3.tar"),
+    ] {
+        new_ucmd!()
+            .args(args)
+            .current_dir(at.as_string())
+            .succeeds();
+        new_ucmd!()
+            .args(&["tf", archive])
+            .current_dir(at.as_string())
+            .succeeds()
+            .stdout_only("a.txt\n");
+    }
+}
+
+#[test]
+fn test_old_style_key_missing_operand_and_hyphen_archive() {
+    let (at, _ucmd) = at_and_ucmd!();
+    at.write("file.txt", "hello");
+
+    new_ucmd!()
+        .args(&["cf"])
+        .current_dir(at.as_string())
+        .fails()
+        .code_is(2)
+        .stderr_contains("Old option 'f' requires an argument.")
+        .stderr_does_not_contain("not recoverable");
+
+    new_ucmd!()
+        .args(&["cfvT", "archive.tar"])
+        .current_dir(at.as_string())
+        .fails()
+        .code_is(2)
+        .stderr_contains("Old option 'T' requires an argument.")
+        .stderr_does_not_contain("not recoverable");
+
+    // Hyphen-prefixed archive name consumed by old-style 'f'
+    new_ucmd!()
+        .args(&["cf", "--verbose", "file.txt"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_output();
+    assert!(at.file_exists("--verbose"));
+    new_ucmd!()
+        .args(&["tf", "--verbose"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_only("file.txt\n");
+}
+
+#[test]
+fn test_old_style_key_unknown_option_and_dash_separator() {
+    let (at, _ucmd) = at_and_ucmd!();
+    at.write("-dash.txt", "dash");
+
+    new_ucmd!()
+        .args(&["cfQ", "archive.tar", "-dash.txt"])
+        .current_dir(at.as_string())
+        .fails()
+        .code_is(64)
+        .stderr_contains("unexpected argument '-Q'");
+
+    new_ucmd!()
+        .args(&["cf-", "archive.tar", "-dash.txt"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .no_output();
+    new_ucmd!()
+        .args(&["tf", "archive.tar"])
+        .current_dir(at.as_string())
+        .succeeds()
+        .stdout_only("-dash.txt\n");
+}
+
 // List operation tests
 
 #[test]

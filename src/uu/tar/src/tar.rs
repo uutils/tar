@@ -26,73 +26,58 @@ pub enum CompressionMode {
     Zstd,
 }
 
-/// Determines whether a string looks like a POSIX tar keystring.
-///
-/// A valid keystring must not start with '-', must contain at least one
-/// function letter (c, x, t, u, r), and every character must be a
-/// recognised key character.
-fn is_posix_keystring(s: &str) -> bool {
-    if s.is_empty() || s.starts_with('-') {
-        return false;
-    }
-    let valid_chars = "cxturvwfblmoz";
-    // function letters: c=create, x=extract, t=list, u=update, r=append
-    // modifier letters: v=verbose, w=interactive, f=file, b=blocking-factor,
-    //                   l=one-file-system, m=modification-time, o=no-same-owner,
-    //                   z=gzip
-    s.chars().all(|c| valid_chars.contains(c)) && s.chars().any(|c| "cxtur".contains(c))
+/// Short options that consume the next command-line operand when used in an
+/// old-style option cluster (for example `tar cfvT archive list`).
+fn old_option_takes_arg(c: char) -> bool {
+    matches!(
+        c,
+        'b' | 'f' | 'g' | 'C' | 'F' | 'H' | 'I' | 'K' | 'L' | 'N' | 'T' | 'V' | 'X'
+    )
 }
 
-/// Expands a POSIX tar keystring at `args[1]` into flag-style arguments
+/// Expands GNU/POSIX old-style options at `args[1]` into dash-prefixed flags
 /// suitable for clap.
 ///
-/// Per the POSIX spec the key operand is a function letter optionally
-/// followed by modifier letters.  Modifier letters `f` and `b` consume
-/// the leading file operands (in the order they appear in the key).
-/// GNU tar is more permissive and accepts non-standard ordering (for
-/// example `fcv`/`vcf`), so we intentionally accept that compatibility mode.
+/// Like GNU tar, any non-empty `args[1]` that does not start with `-` is
+/// treated as a cluster of short option letters whose argument-taking options
+/// consume the following operands in order.
 // Keep argv as `OsString` so non-UTF-8/path-native arguments are preserved.
-fn expand_posix_keystring(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
-    // Only expand when args[1] is valid UTF-8 and looks like a keystring
+fn expand_old_options(args: Vec<std::ffi::OsString>) -> Result<Vec<std::ffi::OsString>, char> {
     let key = match args.get(1).and_then(|s| s.to_str()) {
-        Some(s) if is_posix_keystring(s) => s.to_string(),
-        _ => return args,
+        Some(s) if !s.is_empty() && !s.starts_with('-') => s,
+        _ => return Ok(args),
     };
 
-    // args[2..] are the raw file operands (archive name, blocking factor, files)
     let file_operands = &args[2..];
     let mut result: Vec<std::ffi::OsString> = vec![args[0].clone()];
-    let mut file_idx = 0; // how many file operands have been consumed
+    let mut file_idx = 0;
 
     for c in key.chars() {
-        match c {
-            'f' => {
-                // Next file operand is the archive name
-                result.push(std::ffi::OsString::from("-f"));
-                if file_idx < file_operands.len() {
-                    result.push(file_operands[file_idx].clone());
-                    file_idx += 1;
-                }
+        if c == '-' {
+            result.push(std::ffi::OsString::from("--"));
+            continue;
+        }
+        if old_option_takes_arg(c) {
+            let Some(arg) = file_operands.get(file_idx) else {
+                return Err(c);
+            };
+            file_idx += 1;
+            let bytes = arg.as_encoded_bytes();
+            if bytes.len() > 1 && bytes.starts_with(b"-") {
+                let mut combined = std::ffi::OsString::from(format!("-{c}"));
+                combined.push(arg);
+                result.push(combined);
+            } else {
+                result.push(std::ffi::OsString::from(format!("-{c}")));
+                result.push(arg.clone());
             }
-            'b' => {
-                // Preserve parity with dash-style parsing by forwarding '-b'
-                // and its operand (when present). Since '-b' is currently
-                // unsupported, clap will report it as an unknown argument.
-                result.push(std::ffi::OsString::from("-b"));
-                if file_idx < file_operands.len() {
-                    result.push(file_operands[file_idx].clone());
-                    file_idx += 1;
-                }
-            }
-            other => {
-                result.push(std::ffi::OsString::from(format!("-{other}")));
-            }
+        } else {
+            result.push(std::ffi::OsString::from(format!("-{c}")));
         }
     }
 
-    // Any remaining file operands are the files to archive/extract
     result.extend_from_slice(&file_operands[file_idx..]);
-    result
+    Ok(result)
 }
 
 /// Returns true when clap rejected a value because it was missing (for example
@@ -139,9 +124,10 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         args_vec
     };
 
-    // Support POSIX keystring syntax: `tar cvf archive.tar files…`
-    // where the first operand is a key rather than a flag-prefixed option.
-    let args_to_parse = expand_posix_keystring(args_to_parse);
+    // Support GNU/POSIX old-style options: `tar cvf archive.tar files…`
+    // where the first operand is an option cluster without a leading `-`.
+    let args_to_parse = expand_old_options(args_to_parse)
+        .map_err(|c| usage_error(2, format!("Old option '{c}' requires an argument.")))?;
 
     let matches = match uu_app().try_get_matches_from(args_to_parse) {
         Ok(matches) => matches,
